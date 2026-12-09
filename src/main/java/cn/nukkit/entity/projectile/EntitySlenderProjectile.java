@@ -30,6 +30,7 @@ import java.util.Optional;
 public abstract class EntitySlenderProjectile extends EntityProjectile {
 
     private static final int SPLIT_NUMBER = 10;
+    private static final double BLOCK_HIT_SIZE = 0.05;
     private MovingObjectPosition lastHitBlock;
 
     public EntitySlenderProjectile(FullChunk chunk, CompoundTag nbt) {
@@ -72,23 +73,32 @@ public abstract class EntitySlenderProjectile extends EntityProjectile {
         AxisAlignedBB currentAABB = this.boundingBox.clone();
         var dirVector = new Vector3(dx, dy, dz).multiply(1 / (double) SPLIT_NUMBER);
 
+        double shrinkX = (this.boundingBox.getMaxX() - this.boundingBox.getMinX() - BLOCK_HIT_SIZE) / 2;
+        double shrinkY = (this.boundingBox.getMaxY() - this.boundingBox.getMinY() - BLOCK_HIT_SIZE) / 2;
+        double shrinkZ = (this.boundingBox.getMaxZ() - this.boundingBox.getMinZ() - BLOCK_HIT_SIZE) / 2;
+
+        AxisAlignedBB blockAABB = this.boundingBox.shrink(shrinkX, shrinkY, shrinkZ);
+
         Entity collisionEntity = null;
         Block collisionBlock = null;
         for (int i = 0; i < SPLIT_NUMBER; ++i) {
-            AxisAlignedBB sweptAABB = currentAABB.addCoord(dirVector.x, dirVector.y, dirVector.z);
+            AxisAlignedBB sweptBlock = blockAABB.addCoord(dirVector.x, dirVector.y, dirVector.z);
+            AxisAlignedBB movedBlock = blockAABB.offset(dirVector.x, dirVector.y, dirVector.z);
+
             AxisAlignedBB movedAABB = currentAABB.offset(dirVector.x, dirVector.y, dirVector.z);
 
-            List<Block> collisionBlocks = CollisionHelper.getCollisionBlocks(this.level, sweptAABB);
+            List<Block> collisionBlocks = CollisionHelper.getCollisionBlocks(this.level, sweptBlock);
 
             if (!collisionBlocks.isEmpty()) {
                 Optional<Block> closestBlock = collisionBlocks.stream()
                         .filter(block -> !this.canPassThroughBarrier() || block.getId() != BlockID.BARRIER)
-                        .filter(block -> crossesBlock(block, movedAABB, sweptAABB, dirVector))
+                        .filter(block -> crossesBlock(block, movedBlock, sweptBlock, dirVector))
                         .min(Comparator.comparingDouble(projectile::distanceSquared));
 
                 if (closestBlock.isPresent()) {
                     collisionBlock = closestBlock.get();
                     currentAABB = movedAABB.offset(-dirVector.x, -dirVector.y, -dirVector.z);
+                    blockAABB = movedBlock.offset(-dirVector.x, -dirVector.y, -dirVector.z);
                     break;
                 }
             }
@@ -106,6 +116,7 @@ public abstract class EntitySlenderProjectile extends EntityProjectile {
             }
 
             currentAABB = movedAABB;
+            blockAABB = movedBlock;
         }
         Vector3 centerPoint1 = new Vector3((currentAABB.getMinX() + currentAABB.getMaxX()) / 2,
                 (currentAABB.getMinY() + currentAABB.getMaxY()) / 2,
