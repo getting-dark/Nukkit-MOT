@@ -4906,6 +4906,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     return;
                 }
                 this.handleAuthInputItemStackRequest(authPacket);
+                this.handleAuthInputBlockBreak(authPacket);
 
                 if (!this.isMovementServerAuthoritative()) {
                     this.handleAuthInputCrossbow(authPacket);
@@ -5947,6 +5948,19 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
     }
 
+    private void handleAuthInputBlockBreak(PlayerAuthInputPacket authPacket) {
+        if (this.isServerAuthoritativeBlockBreaking()) {
+            return;
+        }
+        InventoryTransactionPacket tx = authPacket.getItemUseTransaction();
+        if (tx == null
+                || !(tx.transactionData instanceof UseItemData use)
+                || use.actionType != InventoryTransactionPacket.USE_ITEM_ACTION_BREAK_BLOCK) {
+            return;
+        }
+        this.handleBreakBlockUse(use);
+    }
+
     private void handleAuthInputCrossbow(PlayerAuthInputPacket authPacket) {
         if (UsingItemReceive.authInputStartsUsingItem(authPacket)
                 && this.inventory != null && this.inventory.getItemInHandFast() instanceof ItemCrossbow) {
@@ -6443,41 +6457,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                             this.resendRefusedBlockActors(clickLevel, blockVector.asVector3(), blockVector.getSide(face).asVector3());
                             break;
                         case InventoryTransactionPacket.USE_ITEM_ACTION_BREAK_BLOCK:
-                            if (!this.spawned || !this.isAlive()) {
-                                break;
-                            }
-
-                            this.resetCraftingGridType();
-
-                            Item i = this.getInventory().getItemInHand();
-                            Item oldItem = i.clone();
-                            Level breakLevel = this.level;
-
-                            if (this.canInteract(blockVector.add(0.5, 0.5, 0.5), this.isCreative() ? 13 : 7)
-                                    && (i = this.level.useBreakOn(blockVector.asVector3(), face, i, this, true)) != null) {
-                                if (this.isSurvival() || this.isAdventure()) {
-                                    this.foodData.updateFoodExpLevel(0.005);
-                                    if (!i.equals(oldItem) || i.getCount() != oldItem.getCount()) {
-                                        if (oldItem.getId() == i.getId() || i.getId() == 0) {
-                                            inventory.setItemInHand(i);
-                                        } else {
-                                            server.getLogger().debug("Tried to set item " + i.getId() + " but " + this.username + " had item " + oldItem.getId() + " in their hand slot");
-                                        }
-                                        inventory.sendHeldItem(this.getViewers().values());
-                                    }
-                                }
-                                break;
-                            }
-
-                            this.armDeniedCreativeBreakCorrection(blockVector);
-                            inventory.sendContents(this);
-                            inventory.sendHeldItem(this);
-
-                            if (blockVector.distanceSquared(this) < 10000) {
-                                if (this.sendRefusedBlockLayers(breakLevel, blockVector.asVector3())) {
-                                    this.resendRefusedBlockActors(breakLevel, blockVector.asVector3());
-                                }
-                            }
+                            this.handleBreakBlockUse(useItemData);
                             break;
                         case InventoryTransactionPacket.USE_ITEM_ACTION_CLICK_AIR:
                             if (!this.tryAcceptClickAir()) {
@@ -6796,6 +6776,55 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         } finally {
             if (resyncInventoryAfterLegacyTransaction) {
                 this.needSendInventory = true;
+            }
+        }
+    }
+
+    private void handleBreakBlockUse(UseItemData useItemData) {
+        if (!this.spawned || !this.isAlive()) {
+            return;
+        }
+
+        if (this.isSpectator() && this.server.useClientSpectator) {
+            this.needSendInventory = true;
+            return;
+        }
+
+        BlockVector3 blockVector = useItemData.blockPos;
+        BlockFace face = useItemData.face;
+        if (blockVector == null || face == null) {
+            return;
+        }
+
+        this.resetCraftingGridType();
+
+        Item i = this.getInventory().getItemInHand();
+        Item oldItem = i.clone();
+        Level breakLevel = this.level;
+
+        if (this.canInteract(blockVector.add(0.5, 0.5, 0.5), this.isCreative() ? 13 : 7)
+                && (i = this.level.useBreakOn(blockVector.asVector3(), face, i, this, true)) != null) {
+            if (this.isSurvival() || this.isAdventure()) {
+                this.foodData.updateFoodExpLevel(0.005);
+                if (!i.equals(oldItem) || i.getCount() != oldItem.getCount()) {
+                    if (oldItem.getId() == i.getId() || i.getId() == 0) {
+                        inventory.setItemInHand(i);
+                    } else {
+                        server.getLogger().debug("Tried to set item " + i.getId() + " but " + this.username + " had item " + oldItem.getId() + " in their hand slot");
+                    }
+                    inventory.sendHeldItem(this.getViewers().values());
+                }
+            }
+            return;
+        }
+
+        this.armDeniedCreativeBreakCorrection(blockVector);
+        inventory.sendContents(this);
+        inventory.sendHeldItem(this);
+
+        if (blockVector.distanceSquared(this) < 10000) {
+            if (this.sendRefusedBlockLayers(breakLevel, blockVector.asVector3())) {
+                this.resendRefusedBlockActors(breakLevel, blockVector.asVector3());
             }
         }
     }
