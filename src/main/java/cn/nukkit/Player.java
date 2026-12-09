@@ -39,6 +39,7 @@ import cn.nukkit.form.window.FormWindowDialog;
 import cn.nukkit.inventory.*;
 import cn.nukkit.inventory.request.ItemStackRequestHandler;
 import cn.nukkit.inventory.transaction.*;
+import cn.nukkit.inventory.transaction.action.BeaconItemAction;
 import cn.nukkit.inventory.transaction.action.DropItemAction;
 import cn.nukkit.inventory.transaction.action.InventoryAction;
 import cn.nukkit.inventory.transaction.action.SlotChangeAction;
@@ -556,6 +557,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      */
     protected int lastSweetBerryBushDamageTick;
 
+    /**
+     * 当前风弹爆发或重锤猛击的冲击点高度（NaN 表示无）；落地时只结算该点以下的摔落。
+     * <p>
+     * Height of the active wind-charge burst or mace smash impulse (NaN when none);
+     * on landing only the drop below this height deals fall damage.
+     */
+    private double impulseImpactY = Double.NaN;
+
     private float speedToSend = DEFAULT_SPEED;
 
     private final Long2ObjectMap<ShapeInstance> shapes = new Long2ObjectOpenHashMap<>();
@@ -922,6 +931,35 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.startAirTicks = 5;
         }
         this.inAirTicks = 0;
+    }
+
+    /**
+     * 记录最新冲击点，冲击点以上部分的摔落不造成伤害。
+     * <p>
+     * Records the latest impulse impact; the drop above its height deals no fall damage.
+     */
+    public void setIgnoreFallDamageFromCurrentImpulse(double impactY) {
+        this.impulseImpactY = impactY;
+    }
+
+    /**
+     * 合并重锤猛击冲击点，保留较低高度以延续当前冲击的摔落结算。
+     * <p>
+     * Merges a mace smash impact, keeping the lower height for the active impulse.
+     */
+    public void setIgnoreFallDamageFromCurrentMaceSmash(double impactY) {
+        this.impulseImpactY = Double.isNaN(this.impulseImpactY) ? impactY : Math.min(this.impulseImpactY, impactY);
+    }
+
+    @Override
+    protected void updateFallState(boolean onGround) {
+        if (onGround && !Double.isNaN(this.impulseImpactY) && this.highestPosition > this.y) {
+            // 先把最高点收窄到冲击点，父类按收窄后的高度结算并重置
+            // Clamp the apex to the impulse height first; the superclass settles and resets from there
+            this.highestPosition = this.y + Math.max(0, Math.min(this.highestPosition - this.y, this.impulseImpactY - this.y));
+            this.impulseImpactY = Double.NaN;
+        }
+        super.updateFallState(onGround);
     }
 
     @Override
@@ -2667,6 +2705,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * <p>
      * Wind Charged / Weaving / Oozing / Infested were introduced in 1.21.0
      * (protocol v685); sending them to older clients crashes the client.
+     * Freezing was introduced in 1.26.70 (protocol v2259).
      *
      * @param effectId effect id to check
      * @return whether the player's client can receive a packet for this effect
@@ -2676,9 +2715,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return effectId != Effect.WIND_CHARGED
                     && effectId != Effect.WEAVING
                     && effectId != Effect.OOZING
-                    && effectId != Effect.INFESTED;
+                    && effectId != Effect.INFESTED
+                    && effectId != Effect.FREEZING;
         }
-        return true;
+        return this.protocol >= ProtocolInfo.v1_26_70 || effectId != Effect.FREEZING;
     }
 
     @Override
@@ -4483,6 +4523,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     }
                                 }
                             }
+                            for (RuntimeItemMapping.RuntimeEntry paletteEntry : RuntimeItems.getMapping(this.gameVersion).getItemPaletteEntries()) {
+                                if (paletteEntry.isCustomItem() && Item.getCustomItemDefinition(paletteEntry.getIdentifier()) == null) {
+                                    entries.add(new ItemComponentPacket.ItemDefinition(
+                                            paletteEntry.getIdentifier(),
+                                            paletteEntry.getRuntimeId(),
+                                            false,
+                                            2, // ItemVersion.NONE: 方块物品形态 / block item form
+                                            null
+                                    ));
+                                }
+                            }
                             itemComponentPacket.setEntries(entries);
                         } else {
                             if (!Item.getCustomItemDefinition().isEmpty()) {
@@ -5879,21 +5930,24 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 //                    }
                 }
                 break;
-            case ProtocolInfo.BLOCK_ENTITY_DATA_PACKET:
+            case ProtocolInfo.BLOCK_ENTITY_DATA_PACKET: {
                 if (!this.spawned || !this.isAlive()) {
                     break;
                 }
                 BlockEntityDataPacket blockEntityDataPacket = (BlockEntityDataPacket) packet;
-                this.craftingType = CRAFTING_SMALL;
-                this.resetCraftingGridType();
-
                 pos = this.temporalVector.setComponents(blockEntityDataPacket.x, blockEntityDataPacket.y, blockEntityDataPacket.z);
-                if (pos.distanceSquared(this) > 10000) {
-                    break;
+                BlockEntity target = pos.distanceSquared(this) <= 10000 ? this.level.getBlockEntity(pos) : null;
+                boolean beaconUpdate = target instanceof BlockEntityBeacon;
+                if (!beaconUpdate) {
+                    this.craftingType = CRAFTING_SMALL;
+                    this.resetCraftingGridType();
                 }
 
-                BlockEntity t = this.level.getBlockEntity(pos);
-                if (t instanceof BlockEntitySpawnable) {
+                if (target instanceof BlockEntitySpawnable spawnable) {
+                    if (beaconUpdate && this.isInventorySAIGateActive()) {
+                        spawnable.spawnTo(this);
+                        break;
+                    }
                     CompoundTag nbt;
                     try {
                         nbt = NBTIO.read(blockEntityDataPacket.namedTag, ByteOrder.LITTLE_ENDIAN, true);
@@ -5901,11 +5955,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         throw new RuntimeException(e);
                     }
 
-                    if (!((BlockEntitySpawnable) t).updateCompoundTag(nbt, this)) {
-                        ((BlockEntitySpawnable) t).spawnTo(this);
+                    if (!spawnable.updateCompoundTag(nbt, this)) {
+                        spawnable.spawnTo(this);
+                        if (beaconUpdate) {
+                            this.needSendInventory = true;
+                        }
+                    } else if (beaconUpdate) {
+                        this.resetCraftingGridType();
                     }
                 }
                 break;
+            }
             default:
                 break;
         }
@@ -6098,6 +6158,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
             if (a == null) {
                 this.getServer().getLogger().debug("Unmatched inventory action from " + this.username + ": " + networkInventoryAction);
+                this.needSendInventory = true;
+                return;
+            }
+
+            if (a instanceof BeaconItemAction) {
+                // 伴随提示的槽位扣款由客户端预演，服务器在方块实体确认包到达时结算。
+                // The client predicts the debit in this packet. The server settles it on block entity confirmation.
                 this.needSendInventory = true;
                 return;
             }
@@ -9178,13 +9245,12 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             // Don't trust the client to handle this
             this.moveBlockUIContents(Player.ANVIL_WINDOW_ID); // LOOM_WINDOW_ID is the same as ANVIL_WINDOW_ID?
             this.moveBlockUIContents(Player.ENCHANT_WINDOW_ID);
-            this.moveBlockUIContents(Player.BEACON_WINDOW_ID);
             this.moveBlockUIContents(Player.GRINDSTONE_WINDOW_ID);
             this.moveBlockUIContents(Player.SMITHING_WINDOW_ID);
             this.moveBlockUIContents(Player.STONECUTTER_WINDOW_ID);
             this.moveBlockUIContents(Player.CARTOGRAPHY_WINDOW_ID);
 
-            this.playerUIInventory.clearAll();
+            this.playerUIInventory.resetContents();
 
             if (this.craftingGrid instanceof BigCraftingGrid && this.connected) {
                 this.craftingGrid = this.playerUIInventory.getCraftingGrid();
