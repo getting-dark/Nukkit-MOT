@@ -5090,23 +5090,28 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     blockActions = orderBlockActions(authPacket.getBlockActionData().values());
                 }
                 if (!blockActions.isEmpty()) {
+                    boolean serverAuthoritativeBreaking = this.isServerAuthoritativeBlockBreaking();
                     for (PlayerBlockActionData action : blockActions) {
                         BlockVector3 blockPos = action.getPosition();
                         if (blockPos == null) {
                             continue;
                         }
-                        BlockFace blockFace = BlockFace.fromIndex(action.getFacing());
-                        if (this.lastBlockAction != null && this.lastBlockAction.getAction() == PlayerActionType.PREDICT_DESTROY_BLOCK &&
-                                action.getAction() == PlayerActionType.CONTINUE_DESTROY_BLOCK) {
-                            this.onBlockBreakStart(blockPos.asVector3(), blockFace);
-                        }
 
-                        BlockVector3 lastBreakPos = this.lastBlockAction == null ? null : this.lastBlockAction.getPosition();
-                        if (lastBreakPos != null && (lastBreakPos.getX() != blockPos.getX() ||
-                                lastBreakPos.getY() != blockPos.getY() || lastBreakPos.getZ() != blockPos.getZ())) {
-                            this.onBlockBreakAbort(lastBreakPos.asVector3(), BlockFace.DOWN);
-                            if (!endsBlockDestruction(action.getAction())) {
+                        BlockFace blockFace = BlockFace.fromIndex(action.getFacing());
+
+                        if (serverAuthoritativeBreaking) {
+                            if (this.lastBlockAction != null && this.lastBlockAction.getAction() == PlayerActionType.PREDICT_DESTROY_BLOCK &&
+                                    action.getAction() == PlayerActionType.CONTINUE_DESTROY_BLOCK) {
                                 this.onBlockBreakStart(blockPos.asVector3(), blockFace);
+                            }
+
+                            BlockVector3 lastBreakPos = this.lastBlockAction == null ? null : this.lastBlockAction.getPosition();
+                            if (lastBreakPos != null && (lastBreakPos.getX() != blockPos.getX() ||
+                                    lastBreakPos.getY() != blockPos.getY() || lastBreakPos.getZ() != blockPos.getZ())) {
+                                this.onBlockBreakAbort(lastBreakPos.asVector3(), BlockFace.DOWN);
+                                if (!endsBlockDestruction(action.getAction())) {
+                                    this.onBlockBreakStart(blockPos.asVector3(), blockFace);
+                                }
                             }
                         }
 
@@ -6989,13 +6994,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         BlockVector3 blockVector = useItemData.blockPos;
         BlockFace face = useItemData.face;
+        int hotbarSlot = useItemData.hotbarSlot;
         if (blockVector == null || face == null) {
             return;
         }
 
+        this.onBlockBreakAbort(blockVector.asVector3(), face);
+
         this.resetCraftingGridType();
 
-        Item i = this.getInventory().getItemInHand();
+        Item i = this.getInventory().getItem(hotbarSlot);
         Item oldItem = i.clone();
         Level breakLevel = this.level;
 
