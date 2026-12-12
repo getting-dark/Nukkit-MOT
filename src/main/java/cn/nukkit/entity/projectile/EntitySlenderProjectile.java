@@ -266,6 +266,7 @@ public abstract class EntitySlenderProjectile extends EntityProjectile {
         boolean hasUpdate = this.entityBaseTick(tickDiff);
 
         if (this.isAlive()) {
+            this.move(this.motionX, this.motionY, this.motionZ);
             if (!this.isCollided) {
                 updateMotion();
             }
@@ -273,7 +274,6 @@ public abstract class EntitySlenderProjectile extends EntityProjectile {
                 updateRotation();
                 hasUpdate = true;
             }
-            this.move(this.motionX, this.motionY, this.motionZ);
             this.updateMovement();
         }
         return hasUpdate;

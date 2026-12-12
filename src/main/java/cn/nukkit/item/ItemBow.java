@@ -92,10 +92,9 @@ public class ItemBow extends ItemTool {
         Enchantment flameEnchant = this.getEnchantment(Enchantment.ID_BOW_FLAME);
         boolean flame = flameEnchant != null && flameEnchant.getLevel() > 0;
 
-        ThreadLocalRandom random = ThreadLocalRandom.current();
-        Vector3 dir = Vector3.directionFromRotation(player.pitch, player.yaw)
-                .add(0.0075 * random.nextGaussian(), 0.0075 * random.nextGaussian(), 0.0075 * random.nextGaussian());
-        CompoundTag nbt = Entity.getDefaultNBT(player.getEyePosition(), dir, (float) dir.yRotFromDirection(), (float) dir.xRotFromDirection())
+        //ThreadLocalRandom random = ThreadLocalRandom.current();
+        Vector3 dir = Vector3.directionFromRotation(player.pitch, player.yaw);
+        CompoundTag nbt = Entity.getDefaultNBT(player.getEyePosition().add(0, -0.1, 0), dir, (float) dir.yRotFromDirection(), (float) dir.xRotFromDirection())
                 .putShort("Fire", flame ? 45 * 60 : 0)
                 .putDouble("damage", damage)
                 .putByte("auxValue", itemArrow.getDamage())
