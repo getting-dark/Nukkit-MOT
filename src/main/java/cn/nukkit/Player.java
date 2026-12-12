@@ -6565,7 +6565,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     }
 
                     boolean heldSlotChanged = inventory.getHeldItemIndex() != useItemData.hotbarSlot;
-                    if (heldSlotChanged && !this.server.getServerConfig().playerSettings().disableHotbarSlotCorrection()) {
+                    if (heldSlotChanged) {
                         inventory.equipItem(useItemData.hotbarSlot);
                     }
 
@@ -6585,7 +6585,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 return;
                             }
 
-                            Item clickBlockHeld = this.inventory.getItem(useItemData.hotbarSlot);
+                            Item clickBlockHeld = this.inventory.getItemInHand();
                             if (UsingItemReceive.shouldKeepUsingOnClickBlock(
                                     this.isJavaClient(),
                                     this.isUsingItem(),
@@ -6597,11 +6597,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
                             if (!(this.distance(blockVector.asVector3()) > (this.isCreative() ? 13 : 7))) {
                                 if (this.isCreative() || (this.isSpectator() && !this.server.useClientSpectator)) {
-                                    if (this.level.useItemOn(blockVector.asVector3(), inventory.getItem(useItemData.hotbarSlot), face, useItemData.clickPos.x, useItemData.clickPos.y, useItemData.clickPos.z, this) != null) {
+                                    if (this.level.useItemOn(blockVector.asVector3(), inventory.getItemInHand(), face, useItemData.clickPos.x, useItemData.clickPos.y, useItemData.clickPos.z, this) != null) {
                                         break transactionSwitch;
                                     }
                                 } else {
-                                    Item serverItem = inventory.getItem(useItemData.hotbarSlot);
+                                    Item serverItem = inventory.getItemInHand();
                                     Item clientItem = useItemData.itemInHand;
 
                                     // 客户端预测整栈消耗时可能上报空气；方块自身能否激活（如末影之眼）与物品能否激活无关。
@@ -6933,7 +6933,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     break;
                                 }
 
-                                Item itemInHand = this.inventory.getItem(releaseItemData.hotbarSlot);
+                                Item itemInHand = this.inventory.getItemInHand();
                                 PlayerItemConsumeEvent consumeEvent = new PlayerItemConsumeEvent(this, itemInHand);
                                 if (itemInHand.getId() == Item.POTION) {
                                     this.server.getPluginManager().callEvent(consumeEvent);
