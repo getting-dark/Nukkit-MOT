@@ -5232,12 +5232,14 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         this.needSendData = true;
                     } else {
                         this.setSprinting(true);
-                        // A spear charge (minecraft:kinetic_weapon) is meant to be run with: it only
-                        // strikes above a closing speed, and the spear does not slow the player down.
-                        if (!UsingItemReceive.shouldKeepUsingDespiteStartSprinting(
-                                this.isJavaClient(), authHoldToUse, authStartUsingItem)
-                                && !(this.inventory != null && this.inventory.getItemInHandFast().isSpear())) {
-                            this.setUsingItem(false);
+                        if (!this.server.getServerConfig().playerSettings().doNotLimitItemUseInteractions()) {
+                            // A spear charge (minecraft:kinetic_weapon) is meant to be run with: it only
+                            // strikes above a closing speed, and the spear does not slow the player down.
+                            if (!UsingItemReceive.shouldKeepUsingDespiteStartSprinting(
+                                    this.isJavaClient(), authHoldToUse, authStartUsingItem)
+                                    && !(this.inventory != null && this.inventory.getItemInHandFast().isSpear())) {
+                                this.setUsingItem(false);
+                            }
                         }
                     }
                 }
@@ -6563,7 +6565,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     }
 
                     boolean heldSlotChanged = inventory.getHeldItemIndex() != useItemData.hotbarSlot;
-                    if (heldSlotChanged) {
+                    if (heldSlotChanged && !this.server.getServerConfig().playerSettings().disableHotbarSlotCorrection()) {
                         inventory.equipItem(useItemData.hotbarSlot);
                     }
 
@@ -6583,7 +6585,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 return;
                             }
 
-                            Item clickBlockHeld = this.inventory.getItemInHand();
+                            Item clickBlockHeld = this.inventory.getItem(useItemData.hotbarSlot);
                             if (UsingItemReceive.shouldKeepUsingOnClickBlock(
                                     this.isJavaClient(),
                                     this.isUsingItem(),
@@ -6595,11 +6597,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
                             if (!(this.distance(blockVector.asVector3()) > (this.isCreative() ? 13 : 7))) {
                                 if (this.isCreative() || (this.isSpectator() && !this.server.useClientSpectator)) {
-                                    if (this.level.useItemOn(blockVector.asVector3(), inventory.getItemInHand(), face, useItemData.clickPos.x, useItemData.clickPos.y, useItemData.clickPos.z, this) != null) {
+                                    if (this.level.useItemOn(blockVector.asVector3(), inventory.getItem(useItemData.hotbarSlot), face, useItemData.clickPos.x, useItemData.clickPos.y, useItemData.clickPos.z, this) != null) {
                                         break transactionSwitch;
                                     }
                                 } else {
-                                    Item serverItem = inventory.getItemInHand();
+                                    Item serverItem = inventory.getItem(useItemData.hotbarSlot);
                                     Item clientItem = useItemData.itemInHand;
 
                                     // 客户端预测整栈消耗时可能上报空气；方块自身能否激活（如末影之眼）与物品能否激活无关。
@@ -6666,7 +6668,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                             }
 
                             Vector3 directionVector = this.getDirectionVector();
-                            if (inventory.getHeldItemIndex() != useItemData.hotbarSlot) {
+                            if (inventory.getHeldItemIndex() != useItemData.hotbarSlot && !this.server.getServerConfig().playerSettings().disableHotbarSlotCorrection()) {
                                 inventory.equipItem(useItemData.hotbarSlot);
                             }
 
@@ -6678,7 +6680,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 return;
                             }
 
-                            item = this.inventory.getItemInHand();
+                            item = this.inventory.getItem(useItemData.hotbarSlot);
                             boolean predictedFullConsumption = UsingItemReceive.isPredictedFullConsumption(
                                     item, useItemData.itemInHand);
                             if (!UsingItemReceive.shouldUseClickAirItem(item, useItemData.itemInHand)) {
@@ -6758,15 +6760,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                         return;
                     }
 
-                    if (inventory.getHeldItemIndex() != useItemOnEntityData.hotbarSlot) {
+                    if (inventory.getHeldItemIndex() != useItemOnEntityData.hotbarSlot && !this.server.getServerConfig().playerSettings().disableHotbarSlotCorrection()) {
                         inventory.equipItem(useItemOnEntityData.hotbarSlot);
                     }
 
-                    if (!useItemOnEntityData.itemInHand.equalsFast(this.inventory.getItemInHand())) {
+                    if (!useItemOnEntityData.itemInHand.equalsFast(this.inventory.getItem(useItemOnEntityData.hotbarSlot))) {
                         this.inventory.sendHeldItem(this);
                     }
 
-                    item = this.inventory.getItemInHand();
+                    item = this.inventory.getItem(useItemOnEntityData.hotbarSlot);
 
                     switch (useItemOnEntityData.actionType) {
                         case InventoryTransactionPacket.USE_ITEM_ON_ENTITY_ACTION_INTERACT:
@@ -6912,7 +6914,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     return;
                                 }
                                 if (this.isUsingItem()) {
-                                    item = this.inventory.getItemInHand();
+                                    item = this.inventory.getItem(releaseItemData.hotbarSlot);
                                     int ticksUsed = this.server.getTick() - this.startAction;
                                     if (!item.onRelease(this, ticksUsed)) {
                                         this.inventory.sendContents(this);
@@ -6929,7 +6931,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     break;
                                 }
 
-                                Item itemInHand = this.inventory.getItemInHand();
+                                Item itemInHand = this.inventory.getItem(releaseItemData.hotbarSlot);
                                 PlayerItemConsumeEvent consumeEvent = new PlayerItemConsumeEvent(this, itemInHand);
                                 if (itemInHand.getId() == Item.POTION) {
                                     this.server.getPluginManager().callEvent(consumeEvent);
@@ -7023,7 +7025,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         this.armDeniedCreativeBreakCorrection(blockVector);
         inventory.sendContents(this);
-        inventory.sendHeldItem(this);
+        if (!this.server.getServerConfig().playerSettings().disableHotbarSlotCorrection()) inventory.sendHeldItem(this);
 
         if (blockVector.distanceSquared(this) < 10000) {
             if (this.sendRefusedBlockLayers(breakLevel, blockVector.asVector3())) {

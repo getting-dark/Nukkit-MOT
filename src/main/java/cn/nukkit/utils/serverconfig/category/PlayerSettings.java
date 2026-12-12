@@ -40,6 +40,14 @@ public class PlayerSettings extends OkaeriConfig {
     @CustomKey("do-not-limit-interactions")
     private boolean doNotLimitInteractions = false;
 
+    @Comment("Don't limit item use interaction while sprinting")
+    @CustomKey("do-not-limit-item-use-interactions")
+    private boolean doNotLimitItemUseInteractions = false;
+
+    @Comment("Don't correct the server-side selected hotbar slot when an action packet reports a different slot")
+    @CustomKey("disable-hotbar-slot-correction")
+    private boolean disableHotbarSlotCorrection = false;
+
     @Comment("How to handle spaces in usernames (ignore, replace, deny)")
     @CustomKey("space-name-mode")
     private String spaceNameMode = "ignore";
