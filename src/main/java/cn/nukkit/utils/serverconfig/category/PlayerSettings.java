@@ -40,7 +40,7 @@ public class PlayerSettings extends OkaeriConfig {
     @CustomKey("do-not-limit-interactions")
     private boolean doNotLimitInteractions = false;
 
-    @Comment("Don't limit item use interaction while sprinting")
+    @Comment("Don't limit item use interaction while sprinting, attacking")
     @CustomKey("do-not-limit-item-use-interactions")
     private boolean doNotLimitItemUseInteractions = false;
 

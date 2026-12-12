@@ -6668,7 +6668,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                             }
 
                             Vector3 directionVector = this.getDirectionVector();
-                            if (inventory.getHeldItemIndex() != useItemData.hotbarSlot && !this.server.getServerConfig().playerSettings().disableHotbarSlotCorrection()) {
+                            if (inventory.getHeldItemIndex() != useItemData.hotbarSlot) {
                                 inventory.equipItem(useItemData.hotbarSlot);
                             }
 
@@ -6680,7 +6680,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 return;
                             }
 
-                            item = this.inventory.getItem(useItemData.hotbarSlot);
+                            item = this.inventory.getItemInHand();
                             boolean predictedFullConsumption = UsingItemReceive.isPredictedFullConsumption(
                                     item, useItemData.itemInHand);
                             if (!UsingItemReceive.shouldUseClickAirItem(item, useItemData.itemInHand)) {
@@ -6803,8 +6803,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     item = new ItemBlock(Block.get(BlockID.AIR));
                                 }
 
-                                if (item.getId() == 0 || this.inventory.getItemInHandFast().getId() == item.getId()) {
-                                    this.inventory.setItemInHand(item);
+                                if (item.getId() == 0 || this.inventory.getItemFast(useItemOnEntityData.hotbarSlot).getId() == item.getId()) {
+                                    this.inventory.setItem(useItemOnEntityData.hotbarSlot, item);
                                 } else {
                                     server.getLogger().debug("Tried to set item " + item.getId() + " but " + this.username + " had item " + this.inventory.getItemInHandFast().getId() + " in their hand slot");
                                 }
@@ -6824,15 +6824,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 }
                             }
 
-                            this.breakingBlock = null;
-                            this.setUsingItem(false);
+                            if (!this.server.getServerConfig().playerSettings().doNotLimitItemUseInteractions()) {
+                                this.breakingBlock = null;
+                                this.setUsingItem(false);
+                            }
 
                             if (this.sleeping != null) {
                                 this.getServer().getLogger().debug(username + ": USE_ITEM_ON_ENTITY_ACTION_ATTACK while sleeping");
                                 return;
                             }
 
-                            if (this.inventoryOpen) {
+                            if (this.inventoryOpen && !this.server.getServerConfig().playerSettings().doNotLimitItemUseInteractions()) {
                                 this.getServer().getLogger().debug(username + ": USE_ITEM_ON_ENTITY_ACTION_ATTACK while viewing inventory");
                                 return;
                             }
@@ -6881,9 +6883,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 if (item.useOn(target) && item.getDamage() >= item.getMaxDurability()) {
                                     level.addSoundToViewers(this, Sound.RANDOM_BREAK);
                                     level.addParticle(new ItemBreakParticle(this, item));
-                                    this.inventory.setItemInHand(Item.get(0));
-                                } else if (item.getId() == 0 || this.inventory.getItemInHandFast().getId() == item.getId()) {
-                                    this.inventory.setItemInHand(item);
+                                    this.inventory.setItem(useItemOnEntityData.hotbarSlot, Item.get(0));
+                                } else if (item.getId() == 0 || this.inventory.getItemFast(useItemOnEntityData.hotbarSlot).getId() == item.getId()) {
+                                    this.inventory.setItem(useItemOnEntityData.hotbarSlot, item);
                                 } else {
                                     server.getLogger().debug("Tried to set item " + item.getId() + " but " + this.username + " had item " + this.inventory.getItemInHandFast().getId() + " in their hand slot");
                                 }
@@ -6914,7 +6916,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                     return;
                                 }
                                 if (this.isUsingItem()) {
-                                    item = this.inventory.getItem(releaseItemData.hotbarSlot);
+                                    item = this.inventory.getItemInHand();
                                     int ticksUsed = this.server.getTick() - this.startAction;
                                     if (!item.onRelease(this, ticksUsed)) {
                                         this.inventory.sendContents(this);
