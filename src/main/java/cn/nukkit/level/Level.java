@@ -44,6 +44,7 @@ import cn.nukkit.level.format.leveldb.structure.LevelDBChunk;
 import cn.nukkit.level.format.leveldb.structure.LevelDBChunkSection;
 import cn.nukkit.level.generator.Generator;
 import cn.nukkit.level.generator.PopChunkManager;
+import cn.nukkit.level.generator.populator.type.PopulatorJigsawStructure;
 import cn.nukkit.level.generator.task.GenerationTask;
 import cn.nukkit.level.generator.task.LightPopulationTask;
 import cn.nukkit.level.generator.task.PopulationTask;
@@ -137,6 +138,7 @@ public class Level implements ChunkManager, Metadatable {
 
     // Lower values use less memory
     public static final int MAX_BLOCK_CACHE = 1024;
+    private static final double THUNDER_CHUNK_PROBABILITY = 1.0 / 100_000.0;
 
     // The blocks that can randomly tick
     private static final boolean[] randomTickBlocks = new boolean[Block.MAX_BLOCK_ID];
@@ -173,6 +175,9 @@ public class Level implements ChunkManager, Metadatable {
         randomTickBlocks[Block.STILL_WATER] = true;
         randomTickBlocks[Block.CAULDRON_BLOCK] = true;
         randomTickBlocks[Block.POINTED_DRIPSTONE] = true;
+        randomTickBlocks[Block.BRITTLE_ICE] = true;
+        randomTickBlocks[Block.ICICLE] = true;
+        randomTickBlocks[Block.SULFUR_SPIKE] = true;
 
         randomTickBlocks[Block.BAMBOO] = true;
         randomTickBlocks[Block.BAMBOO_SAPLING] = true;
@@ -423,6 +428,18 @@ public class Level implements ChunkManager, Metadatable {
     private final Long2ObjectOpenHashMap<Boolean> chunkPopulationQueue = new Long2ObjectOpenHashMap<>();
     private final Long2LongOpenHashMap chunkPopulationLock = new Long2LongOpenHashMap();
     private final Long2ObjectOpenHashMap<ChunkLightRetry> chunkLightRetries = new Long2ObjectOpenHashMap<>();
+    // 同一列的加载补光和结构重照共用占用标记，否则后挂载的副本会覆盖先前的结果。
+    // Load-time and structure light tasks share a column marker so their copies cannot replace each other.
+    private it.unimi.dsi.fastutil.longs.LongOpenHashSet chunkPlainLightTasks;
+    private static final int RESTORED_LIGHT_RETRY_TICKS = 200;
+    private Long2LongLinkedOpenHashMap restoredStructureLights;
+
+    private it.unimi.dsi.fastutil.longs.LongOpenHashSet plainLightTasks() {
+        if (this.chunkPlainLightTasks == null) {
+            this.chunkPlainLightTasks = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+        }
+        return this.chunkPlainLightTasks;
+    }
 
     private static final class ChunkLightRetry {
         private boolean busy;
@@ -860,6 +877,7 @@ public class Level implements ChunkManager, Metadatable {
             }
 
             this.provider = null;
+            PopulatorJigsawStructure.onLevelClosed(this);
             this.blockMetadata = null;
             this.server.getLevels().remove(this.levelId);
             synchronized (this.generators) {
@@ -1406,9 +1424,7 @@ public class Level implements ChunkManager, Metadatable {
             }
 
             if (this.isThundering()) {
-                for (Map.Entry<Long, ? extends FullChunk> entry : getChunks().entrySet()) {
-                    performThunder(entry.getKey(), entry.getValue());
-                }
+                this.performThunderForLoadedChunks();
             }
         }
 
@@ -1435,10 +1451,11 @@ public class Level implements ChunkManager, Metadatable {
             this.server.getPluginManager().callEvent(event);
 
             if (!event.isCancelled()) {
-                block.onUpdate(BLOCK_UPDATE_NORMAL);
-                if (queuedUpdate.neighbor != null) {
-                    block.onNeighborChange(queuedUpdate.neighbor.getOpposite());
-                }
+                BlockFace neighbor = queuedUpdate.neighbor;
+                BaseFullChunk.runNaturalUpdate(() -> {
+                    block.onUpdate(BLOCK_UPDATE_NORMAL);
+                    if (neighbor != null) block.onNeighborChange(neighbor.getOpposite());
+                });
             }
         }
 
@@ -1467,7 +1484,8 @@ public class Level implements ChunkManager, Metadatable {
             }
         }
 
-        this.tickChunks();
+        BaseFullChunk.runNaturalUpdate(this::tickChunks);
+        this.resumeStructureLights();
 
         synchronized (changedBlocks) {
             if (!this.changedBlocks.isEmpty()) {
@@ -1620,8 +1638,43 @@ public class Level implements ChunkManager, Metadatable {
         return entity.onUpdate(currentTick);
     }
 
-    private void performThunder(long index, FullChunk chunk) {
-        performThunder(index, chunk, Utils.random.nextInt(100000));
+    void performThunderForLoadedChunks() {
+        LevelProvider provider = this.requireProvider();
+        int selected;
+        long[] hashes;
+        if (provider.getClass() == cn.nukkit.level.format.leveldb.LevelDBProvider.class
+                || provider.getClass() == Anvil.class) {
+            // Native providers can reject a miss without allocating a snapshot.
+            int count = provider.getLoadedChunkCount();
+            if (count <= 0) return;
+            selected = nextThunderChunkIndex(0, count, THUNDER_CHUNK_PROBABILITY, Utils.random.nextDouble());
+            if (selected >= count) return;
+            hashes = provider.getLoadedChunkHashes();
+        } else {
+            hashes = provider.getLoadedChunkHashes();
+            if (hashes.length == 0) return;
+            selected = nextThunderChunkIndex(0, hashes.length, THUNDER_CHUNK_PROBABILITY, Utils.random.nextDouble());
+        }
+        while (selected < hashes.length) {
+            long hash = hashes[selected];
+            FullChunk chunk = provider.getLoadedChunk(hash);
+            if (chunk != null) this.performThunder(hash, chunk, 0);
+            int next = selected + 1;
+            if (next >= hashes.length) return;
+            selected = nextThunderChunkIndex(next, hashes.length, THUNDER_CHUNK_PROBABILITY, Utils.random.nextDouble());
+        }
+    }
+
+    static int nextThunderChunkIndex(int start, int endExclusive, double probability, double sample) {
+        if (!(probability > 0.0 && probability < 1.0) || !(sample >= 0.0 && sample < 1.0)
+                || start < 0 || endExclusive < start) {
+            throw new IllegalArgumentException("Invalid geometric thunder selection input");
+        }
+        if (start == endExclusive) return endExclusive;
+        long failures = (long) Math.floor(Math.log1p(-sample) / Math.log1p(-probability));
+        int remaining = endExclusive - start;
+        if (failures >= remaining) return endExclusive;
+        return start + (int) failures;
     }
 
     // Separate the roll from its effects so the rare path can be tested deterministically.
@@ -2649,7 +2702,8 @@ public class Level implements ChunkManager, Metadatable {
                     int lcx = pos.getFloorX() & 0xF;
                     int lcz = pos.getFloorZ() & 0xF;
                     int oldLevel = chunk.getBlockLight(lcx, pos.getFloorY(), lcz);
-                    int newLevel = Block.getBlockLight(chunk.getBlockId(lcx, pos.getFloorY(), lcz));
+                    int y = pos.getFloorY();
+                    int newLevel = Block.getBlockLight(chunk.getBlockId(lcx, y, lcz), chunk.getBlockData(lcx, y, lcz));
                     if (oldLevel != newLevel) {
                         if (lightPropagationQueue == null) {
                             lightPropagationQueue = new ConcurrentLinkedQueue<>();
@@ -3217,6 +3271,8 @@ public class Level implements ChunkManager, Metadatable {
                 ev.setCancelled();
             } else if (!player.isOp() && isInSpawnRadius(target)) {
                 ev.setCancelled();
+            } else if (this.isAllowDenyRestricted(target.getId(), target, player)) {
+                ev.setCancelled();
             } else if (!ev.getInstaBreak() && ev.isFastBreak()) {
                 ev.setCancelled();
             }
@@ -3364,6 +3420,10 @@ public class Level implements ChunkManager, Metadatable {
                     }
                 }
 
+                if (item.canBeActivated() && item.placesBlockOnActivate() && this.isDenyProtected(block, player)) {
+                    return null;
+                }
+
                 if (item.canBeActivated() && item.onActivate(this, player, block, target, face, fx, fy, fz)) {
                     if (item.getCount() <= 0) {
                         item = new ItemBlock(Block.get(BlockID.AIR), 0, 0);
@@ -3462,6 +3522,10 @@ public class Level implements ChunkManager, Metadatable {
             }
 
             if (!player.isOp() && isInSpawnRadius(target)) {
+                event.setCancelled();
+            }
+
+            if (this.isAllowDenyRestricted(hand.getId(), block, player)) {
                 event.setCancelled();
             }
 
@@ -3583,6 +3647,53 @@ public class Level implements ChunkManager, Metadatable {
 
     public boolean isInSpawnRadius(Vector3 vector3) {
         return server.getSpawnRadius() > -1 && new Vector2(vector3.x, vector3.z).distance(new Vector2(this.getSpawnLocation().x, this.getSpawnLocation().z)) <= server.getSpawnRadius();
+    }
+
+    /**
+     * 允许/拒绝方块是否禁止该玩家改动此位置的方块：标记方块自身只有管理员能放置或破坏，
+     * 其余位置只看同列下方最高的标记，且标记只保护其上方区域。
+     * <p>
+     * Whether allow/deny markers forbid this player from changing the block at the given
+     * position. The markers themselves are operator-only; elsewhere the highest marker in
+     * the column below decides, and markers protect only the area above them.
+     */
+    boolean isAllowDenyRestricted(int blockId, Vector3 pos, Player player) {
+        if (player == null || player.isOp()) {
+            return false;
+        }
+        return blockId == BlockID.ALLOW || blockId == BlockID.DENY || this.isDenyProtected(pos, player);
+    }
+
+    /**
+     * 该位置是否处于拒绝方块保护范围内：同列下方最高的标记是拒绝方块时受保护，
+     * 允许方块解除该列保护，管理员不受限制。
+     * <p>
+     * Whether the position lies inside a deny block's protected area: the column is protected
+     * when the highest marker below it is a deny block, an allow marker lifts the protection,
+     * and operators are exempt.
+     */
+    public boolean isDenyProtected(Vector3 pos, Player player) {
+        if (player == null || player.isOp()) {
+            return false;
+        }
+        int x = pos.getFloorX();
+        int z = pos.getFloorZ();
+        BaseFullChunk chunk = this.getChunkIfLoaded(x >> 4, z >> 4);
+        if (chunk == null) {
+            return false;
+        }
+        int localX = x & 0xf;
+        int localZ = z & 0xf;
+        for (int y = pos.getFloorY() - 1; y >= this.getMinBlockY(); y--) {
+            int id = chunk.getBlockId(localX, y, localZ);
+            if (id == BlockID.ALLOW) {
+                return false;
+            }
+            if (id == BlockID.DENY) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public Entity getEntity(long entityId) {
@@ -4045,12 +4156,58 @@ public class Level implements ChunkManager, Metadatable {
         if (chunk == null) {
             chunk = this.forceLoadChunk(index, chunkX, chunkZ, create);
         } else if (this.server.isPrimaryThread()) {
-            // Provider-direct loads bypass Level mounting; replay only their deferred ticks here
-            // without changing entity initialization or ChunkLoadEvent lifecycle semantics.
-            // provider 直载绕过 Level 挂载;这里只回放延迟方块刻,不改变实体初始化与事件生命周期
-            chunk.replayDeferredBlockUpdates();
+            // Provider-direct loads bypass mounting. Do not reinitialize entities or fire ChunkLoadEvent.
+            // provider 直载绕过挂载流程，不重复初始化实体或触发 ChunkLoadEvent。
+            this.replayDeferredChunkWork(chunk);
         }
         return chunk;
+    }
+
+    private void replayDeferredChunkWork(BaseFullChunk chunk) {
+        chunk.replayDeferredBlockUpdates();
+        if (!chunk.takeStructureResumeRequest()) return;
+        if (chunk.isStructureLightPending()) {
+            this.queueRestoredLight(chunk.getIndex(), this.getCurrentTick());
+        }
+        if (!chunk.getPendingStructures().isEmpty()) {
+            Generator generator = this.getGenerator();
+            if (generator != null) generator.resumeStructures(chunk);
+        }
+    }
+
+    private void queueRestoredLight(long index, long dueTick) {
+        if (this.restoredStructureLights == null) this.restoredStructureLights = new Long2LongLinkedOpenHashMap();
+        this.restoredStructureLights.put(index, dueTick);
+    }
+
+    void resumeStructureLights() {
+        if (this.restoredStructureLights == null) return;
+        long now = this.getCurrentTick();
+        int batch = Math.min(this.restoredStructureLights.size(), PopulatorJigsawStructure.RELIGHT_BATCH_SIZE);
+        for (int i = 0; i < batch; i++) {
+            long index = this.restoredStructureLights.firstLongKey();
+            long dueTick = this.restoredStructureLights.removeFirstLong();
+            int x = getHashX(index);
+            int z = getHashZ(index);
+            BaseFullChunk chunk = this.getChunkIfLoaded(x, z);
+            if (chunk == null || !chunk.isStructureLightPending()) continue;
+            if (now < dueTick || this.isChunkPopulationBusy(x, z) || this.hasLightTaskInRange(x, z)) {
+                this.restoredStructureLights.put(index, dueTick);
+                continue;
+            }
+            // 重启后光源可能还在磁盘上的相邻区块中，只读取已存在的列。
+            // After a restart neighbouring emitters may still be on disk. Never generate new terrain here.
+            for (int dz = -1; dz <= 1; dz++) {
+                for (int dx = -1; dx <= 1; dx++) this.getChunk(x + dx, z + dz, false);
+            }
+            boolean submitted = this.tryScheduleStructureRelight(x, z, chunk, success -> {
+                if (!success && this.provider != null) {
+                    this.queueRestoredLight(index, this.getCurrentTick() + RESTORED_LIGHT_RETRY_TICKS);
+                }
+            });
+            if (!submitted) this.queueRestoredLight(index, now + RESTORED_LIGHT_RETRY_TICKS);
+        }
+        if (this.restoredStructureLights.isEmpty()) this.restoredStructureLights = null;
     }
 
     @Nullable
@@ -4062,7 +4219,7 @@ public class Level implements ChunkManager, Metadatable {
         BaseFullChunk chunk = this.getChunkIfLoaded(chunkX, chunkZ);
         if (chunk != null) {
             if (this.server.isPrimaryThread()) {
-                chunk.replayDeferredBlockUpdates();
+                this.replayDeferredChunkWork(chunk);
             }
         }
         return chunk;
@@ -4076,13 +4233,27 @@ public class Level implements ChunkManager, Metadatable {
         this.generateChunkCallback(x, z, chunk, isPopulated, false);
     }
 
-    private void generateChunkCallback(final int x, final int z, BaseFullChunk chunk,
-                                       final boolean isPopulated, boolean lightRecoveryCompleted) {
+    /**
+     * 与 {@link #generateChunkCallback(int, int, BaseFullChunk)} 相同，但回报是否真正挂载。
+     * <p>
+     * Same as {@link #generateChunkCallback(int, int, BaseFullChunk)}, but reports whether the
+     * chunk was actually mounted.
+     */
+    public boolean tryGenerateChunkCallback(int x, int z, BaseFullChunk chunk) {
+        return this.generateChunkCallback(x, z, chunk, true, false);
+    }
+
+    /**
+     * @return 是否真正挂载；provider 已移除（世界关闭/切换）时返回 {@code false}
+     *         / whether the chunk was mounted; {@code false} when the provider is gone
+     */
+    private boolean generateChunkCallback(final int x, final int z, BaseFullChunk chunk,
+                                          final boolean isPopulated, boolean lightRecoveryCompleted) {
         this.providerLock.readLock().lock();
         try {
             LevelProvider levelProvider = this.getProvider();
             if (levelProvider == null) {
-                return;
+                return false;
             }
             long index = Level.chunkHash(x, z);
             // 生成/population 经 chunk.setBlock 与 level.setBlockAt 直写，不触发方块更新，
@@ -4121,6 +4292,7 @@ public class Level implements ChunkManager, Metadatable {
                 chunk.setProvider(levelProvider);
                 this.setChunk(x, z, chunk, false);
             }
+            return true;
         } finally {
             this.providerLock.readLock().unlock();
         }
@@ -4145,44 +4317,13 @@ public class Level implements ChunkManager, Metadatable {
         // 区块对象即将被替换,任何 in-flight 异步读取结果都已过期,挂载时须丢弃
         // The chunk object is about to be replaced; any in-flight async read result is now stale and must be dropped on mount
         this.invalidatePendingChunkLoad(index);
-        FullChunk oldChunk = this.getChunk(chunkX, chunkZ, false);
+        BaseFullChunk oldChunk = this.getChunk(chunkX, chunkZ, false);
 
         if (oldChunk != chunk) {
             if (unload && oldChunk != null) {
                 this.unloadChunk(chunkX, chunkZ, false, false);
-            } else {
-                Map<Long, Entity> oldEntities = oldChunk != null ? oldChunk.getEntities() : Collections.emptyMap();
-
-                Map<Long, BlockEntity> oldBlockEntities = oldChunk != null ? oldChunk.getBlockEntities() : Collections.emptyMap();
-
-                if (!oldEntities.isEmpty()) {
-                    Iterator<Map.Entry<Long, Entity>> iter = oldEntities.entrySet().iterator();
-                    while (iter.hasNext()) {
-                        Map.Entry<Long, Entity> entry = iter.next();
-                        Entity entity = entry.getValue();
-                        chunk.addEntity(entity);
-                        if (oldChunk != null) {
-                            iter.remove();
-                            oldChunk.removeEntity(entity);
-                            entity.chunk = chunk;
-                        }
-                    }
-                }
-
-                if (!oldBlockEntities.isEmpty()) {
-                    Iterator<Map.Entry<Long, BlockEntity>> iter = oldBlockEntities.entrySet().iterator();
-                    while (iter.hasNext()) {
-                        Map.Entry<Long, BlockEntity> entry = iter.next();
-                        BlockEntity blockEntity = entry.getValue();
-                        chunk.addBlockEntity(blockEntity);
-                        if (oldChunk != null) {
-                            iter.remove();
-                            oldChunk.removeBlockEntity(blockEntity);
-                            blockEntity.chunk = chunk;
-                        }
-                    }
-                }
-
+            } else if (oldChunk != null) {
+                migrateChunkEntities(oldChunk, chunk);
             }
             this.requireProvider().setChunk(chunkX, chunkZ, chunk);
         }
@@ -4195,6 +4336,22 @@ public class Level implements ChunkManager, Metadatable {
             for (ChunkLoader loader : this.getChunkLoaders(chunkX, chunkZ)) {
                 loader.onChunkChanged(chunk);
             }
+        }
+    }
+
+    private static void migrateChunkEntities(BaseFullChunk oldChunk, BaseFullChunk chunk) {
+        for (Entity entity : new ArrayList<>(oldChunk.getEntities().values())) {
+            chunk.addEntity(entity);
+            oldChunk.removeEntity(entity);
+            entity.chunk = chunk;
+        }
+
+        // 迁移时 PDC 随方块实体转移，旧区块无需创建替代实体。
+        // The PDC moves with its block entity, so the old chunk needs no replacement.
+        for (BlockEntity blockEntity : new ArrayList<>(oldChunk.getBlockEntities().values())) {
+            chunk.addBlockEntity(blockEntity);
+            oldChunk.detachBlockEntity(blockEntity);
+            blockEntity.chunk = chunk;
         }
     }
 
@@ -4536,6 +4693,28 @@ public class Level implements ChunkManager, Metadatable {
         this.getPendingChunkRequests(player.getGameVersion()).add(index);
     }
 
+    /**
+     * 重照光后把已下发的区块重新发给正在使用它的玩家。
+     * <p>
+     * Re-sends an already delivered chunk to the players currently using it after a relight.
+     */
+    public void resendChunk(int x, int z) {
+        long index = Level.chunkHash(x, z);
+        // 同协议的收件人共用一次发送。先移除旧名单，避免已取消的请求搭上别人的重发。
+        // Drop each old cohort before firing events, so a cancelled player cannot ride another player's resend.
+        for (var entry : this.chunkSendQueues.entrySet()) {
+            if (entry.getValue().remove(index) != null) {
+                this.getPendingChunkRequests(entry.getKey()).remove(index);
+                this.releaseChunkRequest(entry.getKey(), index);
+            }
+        }
+        for (Player player : this.getChunkPlayers(x, z).values()) {
+            if (player.isConnected() && player.getLevel() == this && player.getLoaderId() > 0) {
+                player.requestChunkResend(x, z);
+            }
+        }
+    }
+
     private void sendChunk(int x, int z, long index, DataPacket packet) {
         for (GameVersion version : chunkSendTasks.keySet()) {
             this.sendChunkInternal(x, z, index, packet, version);
@@ -4733,7 +4912,7 @@ public class Level implements ChunkManager, Metadatable {
                                 wallPositions.add(((blockY - minY) << 8) | (bx << 4) | bz);
                             }
                             if (changed) {
-                                this.setBlock(block, 0, block, true, false);
+                                BaseFullChunk.runNaturalUpdate(() -> this.setBlock(block, 0, block, true, false));
                             }
                         }
                     }
@@ -4748,7 +4927,7 @@ public class Level implements ChunkManager, Metadatable {
                 int bz = packed & 0xF;
                 Block wallBlock = this.getBlock(baseX + bx, wallY, baseZ + bz, 0);
                 if (wallBlock instanceof BlockWall wall && wall.autoConfigureState()) {
-                    this.setBlock(wallBlock, 0, wallBlock, true, false);
+                    BaseFullChunk.runNaturalUpdate(() -> this.setBlock(wallBlock, 0, wallBlock, true, false));
                 }
             }
             // 成功完成后才清标志：中途异常保留标志，待发送/邻居挂载时重试
@@ -5163,7 +5342,7 @@ public class Level implements ChunkManager, Metadatable {
         boolean anyPullMode = false;
         for (Player player : recipients.values()) {
             if (this.isChunkRecipient(player, index) && matchMVChunkProtocol(protocol, player.getGameVersion())) {
-                if (player.isSubChunkPullMode()) {
+                if (player.isSubChunkPullMode() || player.needsPullChunkReplacement(index)) {
                     anyPullMode = true;
                 }
                 if (player.isClientBlobCacheActive()) {
@@ -5202,8 +5381,11 @@ public class Level implements ChunkManager, Metadatable {
                     if (!this.isChunkRecipient(player, index) || !matchMVChunkProtocol(protocol, player.getGameVersion())) {
                         continue;
                     }
-                    if (player.isSubChunkPullMode()) {
-                        if (player.isClientBlobCacheActive() && biomes != null) {
+                    if (player.isSubChunkPullMode() || player.needsPullChunkReplacement(index)) {
+                        // 热重载可能缺少生物群系快照。切图时拉取列必须继续使用拉取模式。
+                        // Reloads can lack captured biomes. Keep pull shells in pull mode across world changes.
+                        boolean useShell = biomes != null && !player.needsFullChunkReplacement(index);
+                        if (useShell && player.isClientBlobCacheActive()) {
                             if (!biomeBlobPrepared) {
                                 biomeBlobHash = XXHash64.hash(biomes);
                                 this.server.getClientCacheBlobStore().put(biomeBlobHash, biomes);
@@ -5219,16 +5401,13 @@ public class Level implements ChunkManager, Metadatable {
                             }
                             // pending 超限降级为 raw shell / pending over cap: degrade to a raw shell
                         }
-                        if (biomes != null) {
+                        if (useShell) {
                             if (pullRawPacket == null) {
                                 pullRawPacket = this.buildPullLevelChunkPacket(protocol, x, z, subChunkCount, false, 0, biomes, borderBlocks);
                             }
                             if (!this.isChunkOwnerCurrent(protocol, index, recipients)) return;
                             player.sendChunk(x, z, pullRawPacket);
                         } else {
-                            // 序列化时捕获未开启（/reload 翻转窗口）：退全量，避免发出无 biomes 的空壳
-                            // / Capture was off when this column was serialized (a /reload
-                            // flip window): fall back to a full send instead of a biome-less shell
                             if (!this.isChunkOwnerCurrent(protocol, index, recipients)) return;
                             player.sendChunk(x, z, subChunkCount, payload, this.getDimension());
                         }
@@ -5430,7 +5609,7 @@ public class Level implements ChunkManager, Metadatable {
         if (levelProvider.isChunkLoaded(index)) {
             BaseFullChunk chunk = levelProvider.getLoadedChunk(index);
             if (chunk != null && this.server.isPrimaryThread()) {
-                chunk.replayDeferredBlockUpdates();
+                this.replayDeferredChunkWork(chunk);
             }
             return chunk != null;
         }
@@ -5460,7 +5639,7 @@ public class Level implements ChunkManager, Metadatable {
             // Persisted ticks historically enter the Level scheduler before ChunkLoadEvent, while
             // entities and block entities remain initialized afterwards by initChunk().
             // 持久化方块刻应在 ChunkLoadEvent 前进入调度器;实体与方块实体仍由事件后的 initChunk 初始化
-            chunk.replayDeferredBlockUpdates();
+            this.replayDeferredChunkWork(chunk);
             this.server.getPluginManager().callEvent(new ChunkLoadEvent(chunk, !chunk.isGenerated()));
         } else {
             this.unloadChunk(x, z, false);
@@ -5478,8 +5657,14 @@ public class Level implements ChunkManager, Metadatable {
         if (!chunk.isLightPopulated() && chunk.isPopulated() && this.server.lightUpdates) {
             if (this.chunkLightRetries.containsKey(index)) {
                 this.resumePendingLightRetry(index, x, z);
-            } else if (!this.chunkPopulationQueue.containsKey(index)) {
-                this.server.getScheduler().scheduleAsyncTask(InternalPlugin.INSTANCE, new LightPopulationTask(this, chunk));
+            } else if (!this.chunkPopulationQueue.containsKey(index) && this.plainLightTasks().add(index)) {
+                try {
+                    this.server.getScheduler().scheduleAsyncTask(InternalPlugin.INSTANCE,
+                            new LightPopulationTask(this, chunk));
+                } catch (RuntimeException | Error failure) {
+                    this.plainLightTasks().remove(index);
+                    this.server.getLogger().error("Failed to schedule light population for chunk " + x + ", " + z, failure);
+                }
             }
         }
 
@@ -5921,6 +6106,16 @@ public class Level implements ChunkManager, Metadatable {
      * Transfers the column to an independent light-recovery task.
      */
     public void scheduleChunkLightRetry(int x, int z, BaseFullChunk chunk) {
+        this.scheduleChunkLightRetry(x, z, chunk, false);
+    }
+
+    /**
+     * 将该列转入独立的光照恢复任务，完成后可选择重新下发区块。
+     * <p>
+     * Transfers the column to an independent light-recovery task and optionally re-sends the chunk
+     * once relighting finishes.
+     */
+    public void scheduleChunkLightRetry(int x, int z, BaseFullChunk chunk, boolean resendAfterLight) {
         long index = Level.chunkHash(x, z);
         boolean pending = this.chunkPopulationQueue.containsKey(index);
         ChunkLightRetry retry = this.chunkLightRetries.get(index);
@@ -5941,11 +6136,82 @@ public class Level implements ChunkManager, Metadatable {
             return;
         }
         try {
-            server.getScheduler().scheduleAsyncTask(InternalPlugin.INSTANCE, new LightPopulationTask(this, chunk, retry));
+            server.getScheduler().scheduleAsyncTask(InternalPlugin.INSTANCE,
+                    new LightPopulationTask(this, chunk, retry, resendAfterLight));
         } catch (RuntimeException | Error failure) {
             this.pauseChunkLightRetry(x, z);
             server.getLogger().error("Failed to schedule light retry for chunk " + x + ", " + z, failure);
         }
+    }
+
+    public boolean isChunkPopulationBusy(int x, int z) {
+        long index = chunkHash(x, z);
+        return this.chunkPopulationQueue.containsKey(index) || this.chunkLightRetries.containsKey(index)
+                || this.chunkPopulationLock.containsKey(index);
+    }
+
+    private boolean hasLightTaskInRange(int x, int z) {
+        // 相邻任务会互相替换对方的快照来源。间隔两列仍可并发。
+        // Adjacent tasks would replace each other's inputs. Centers two columns apart can run together.
+        LongSet active = this.plainLightTasks();
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if (active.contains(chunkHash(x + dx, z + dz))) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 为已写入的结构区块强制重算光照并重发；列仍被 population 或光照任务占用时返回 false。
+     * <p>
+     * Forces a relight and resend for a written structure chunk; returns false while the column is
+     * still owned by a population or light task. No receipt is created, so the task is never short-
+     * circuited by the chunk's stale {@code lightPopulated} flag.
+     */
+    public boolean tryScheduleStructureRelight(int x, int z, BaseFullChunk chunk) {
+        return this.tryScheduleStructureRelight(x, z, chunk, null);
+    }
+
+    /**
+     * 与 {@link #tryScheduleStructureRelight(int, int, BaseFullChunk)} 相同，并在任务链结束（成功或最终失败）
+     * 时在主线程回调一次，供结构闸门决定是否继续重试。
+     * <p>
+     * Same as {@link #tryScheduleStructureRelight(int, int, BaseFullChunk)}, and reports the task
+     * chain's final outcome once on the main thread so the structure gate can retry after a failure.
+     */
+    public boolean tryScheduleStructureRelight(int x, int z, BaseFullChunk chunk, Consumer<Boolean> onFinished) {
+        if (chunk == null || !chunk.isPopulated()) {
+            return false;
+        }
+        long index = chunkHash(x, z);
+        Server server = this.server;
+        if (server == null || this.isChunkPopulationBusy(x, z) || this.hasLightTaskInRange(x, z)) {
+            return false;
+        }
+        this.plainLightTasks().add(index);
+        try {
+            server.getScheduler().scheduleAsyncTask(InternalPlugin.INSTANCE,
+                    new LightPopulationTask(this, chunk, null, true, success -> {
+                        this.plainLightTasks().remove(index);
+                        if (onFinished != null) onFinished.accept(success);
+                    }));
+            return true;
+        } catch (RuntimeException | Error failure) {
+            this.plainLightTasks().remove(index);
+            server.getLogger().error("Failed to schedule structure relight for chunk " + x + ", " + z, failure);
+            return false;
+        }
+    }
+
+    /**
+     * 无回执普通补光任务结束时清除占用标记，避免结构重照闸门永久避让。
+     * <p>
+     * Clears the ordinary receipt-less light task marker when the task chain ends, so the structure
+     * relight gate does not avoid the column forever.
+     */
+    public void unmarkPlainLightTask(int x, int z) {
+        this.plainLightTasks().remove(Level.chunkHash(x, z));
     }
 
     public void pauseChunkLightRetry(int x, int z) {
