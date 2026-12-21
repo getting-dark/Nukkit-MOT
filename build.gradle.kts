@@ -473,29 +473,59 @@ tasks {
     // Idempotent: already-minified files are unchanged on a second pass.
     processResources {
         doLast {
-            val minifyGson = com.google.gson.GsonBuilder().disableHtmlEscaping().create()
+            val minifyGson = com.google.gson.GsonBuilder()
+                .disableHtmlEscaping()
+                .create()
+
             @Suppress("DEPRECATION")
             val outDir = destinationDir
-            // 任务临时目录与输出同盘，保证原子替换可用，残留也不会进入资源树
-            // Task temp dir shares the output volume for atomic moves; leftovers never reach the resource tree
+
+            // 一時ファイルは出力先と同じボリュームに作成する
             val tempDir = temporaryDir.toPath()
             Files.createDirectories(tempDir)
+
             outDir.walkTopDown()
                 .filter { it.isFile && it.extension.equals("json", ignoreCase = true) }
                 .forEach { file ->
-                    val parsed = com.google.gson.JsonParser.parseReader(file.reader(Charsets.UTF_8))
+                    val parsed = file.reader(Charsets.UTF_8).use {
+                        com.google.gson.JsonParser.parseReader(it)
+                    }
+
+                    val target = file.toPath()
                     val tmp = Files.createTempFile(tempDir, file.name, ".tmp")
+
                     try {
-                        Files.newBufferedWriter(tmp, Charsets.UTF_8).use { it.write(minifyGson.toJson(parsed)) }
-                        Files.move(tmp, file.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                        // 一時ファイルへの書き込みを完了してから置き換える
+                        Files.newBufferedWriter(tmp, Charsets.UTF_8).use {
+                            it.write(minifyGson.toJson(parsed))
+                        }
+
+                        try {
+                            // まず原子的な置き換えを試みる
+                            Files.move(
+                                tmp,
+                                target,
+                                StandardCopyOption.ATOMIC_MOVE,
+                                StandardCopyOption.REPLACE_EXISTING
+                            )
+                        } catch (e: java.nio.file.AtomicMoveNotSupportedException) {
+                            // 原子的な移動がサポートされない場合のみ通常の置き換えにする
+                            Files.move(
+                                tmp,
+                                target,
+                                StandardCopyOption.REPLACE_EXISTING
+                            )
+                        }
                     } catch (e: Exception) {
                         try {
                             Files.deleteIfExists(tmp)
                         } catch (cleanup: Exception) {
                             e.addSuppressed(cleanup)
                         }
+
                         throw e
                     }
+
                     logger.debug("Minified ${file.name}")
                 }
         }
