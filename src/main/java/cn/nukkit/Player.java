@@ -7498,7 +7498,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 this.foodData.updateFoodExpLevel(0.005);
                 if (!i.equals(oldItem) || i.getCount() != oldItem.getCount()) {
                     if (oldItem.getId() == i.getId() || i.getId() == 0) {
-                        inventory.setItemInHand(i);
+                        inventory.setItem(hotbarSlot, i);
                     } else {
                         server.getLogger().debug("Tried to set item " + i.getId() + " but " + this.username + " had item " + oldItem.getId() + " in their hand slot");
                     }
