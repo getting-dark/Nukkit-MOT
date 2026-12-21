@@ -7019,7 +7019,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     if (!transaction.execute()) {
                         this.server.getLogger().debug("Failed to execute inventory transaction from " + this.username + " with actions: " + Arrays.toString(transactionPacket.actions));
                         failedTransactions++;
-                        if (failedTransactions > 15) {
+                        if (failedTransactions > 30) {
                             this.close("", "Too many failed inventory transactions");
                         }
                     }
@@ -7261,8 +7261,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                                 return;
                             }
 
-                            this.breakingBlock = null;
-                            this.setUsingItem(false);
+                            if (!this.server.getServerConfig().playerSettings().doNotLimitItemUseInteractions()) {
+                                this.breakingBlock = null;
+                                this.setUsingItem(false);
+                            }
 
                             PlayerInteractEntityEvent playerInteractEntityEvent = new PlayerInteractEntityEvent(this, target, item, useItemOnEntityData.clickPos);
                             if (this.isSpectator()) {
