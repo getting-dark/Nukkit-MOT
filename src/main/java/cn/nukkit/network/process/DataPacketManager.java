@@ -6,6 +6,7 @@ import cn.nukkit.Server;
 import cn.nukkit.network.process.processor.ServerboundDataDrivenScreenClosedProcessor;
 import cn.nukkit.network.process.processor.ServerboundDataStoreProcessor;
 import cn.nukkit.network.process.processor.common.*;
+import cn.nukkit.network.process.processor.netease.LoadingScreenProcessor;
 import cn.nukkit.network.process.processor.netease.PyRpcProcessor;
 import cn.nukkit.network.process.processor.netease.SyncSkinProcessor;
 import cn.nukkit.network.process.processor.v113.*;
@@ -263,6 +264,7 @@ public final class DataPacketManager {
                 PlayerHotbarProcessor.INSTANCE,
                 PlayerInputProcessor.INSTANCE,
                 PlayerSkinProcessor.INSTANCE,
+                PositionTrackingDBClientRequestProcessor.INSTANCE,
                 PyRpcProcessor.INSTANCE,
                 SyncSkinProcessor.INSTANCE,
                 RequestChunkRadiusProcessor.INSTANCE,
@@ -277,7 +279,10 @@ public final class DataPacketManager {
                 StructureBlockUpdateProcessor.INSTANCE,
                 StructureTemplateDataRequestProcessor.INSTANCE
         );
+        registerVersionedProcessors();
+    }
 
+    private static void registerVersionedProcessors() {
         registerProcessor(
                 ProtocolInfo.v1_1_0,
                 CommandStepProcessor_v113.INSTANCE,
@@ -328,6 +333,11 @@ public final class DataPacketManager {
         registerProcessor(
                 ProtocolInfo.v1_20_50,
                 ToggleCrafterSlotRequestProcessor.INSTANCE
+        );
+
+        registerProcessor(
+                ProtocolInfo.v1_21_124,
+                LoadingScreenProcessor.INSTANCE
         );
 
         registerProcessor(

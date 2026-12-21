@@ -59,6 +59,8 @@ import cn.nukkit.level.*;
 import cn.nukkit.level.format.FullChunk;
 import cn.nukkit.level.format.generic.BaseFullChunk;
 import cn.nukkit.level.generator.End;
+import cn.nukkit.level.generator.Flat;
+import cn.nukkit.level.generator.populator.impl.PopulatorEndPlatform;
 import cn.nukkit.level.generator.populator.type.PopulatorJigsawStructure;
 import cn.nukkit.level.particle.ItemBreakParticle;
 import cn.nukkit.level.particle.PunchBlockParticle;
@@ -286,6 +288,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     private int deniedCreativeBreakExpiresAtTick;
 
     protected Location teleportPosition = null;
+    private Level pendingEndPortalOrigin;
 
     protected int lastTeleportTick = -1;
 
@@ -330,6 +333,22 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     private volatile long chunkDeliveryEpoch;
     private volatile long chunkOrderEpoch;
     private PlayerChunkTransfer chunkTransfer;
+    @OnlyNetEase
+    private Int2ObjectOpenHashMap<PlayerChunkTransfer> dimensionTransfers;
+    @OnlyNetEase
+    private boolean awaitingWorldLanding;
+    @OnlyNetEase
+    private MovePlayerPacket pendingWorldPosition;
+    @OnlyNetEase
+    private boolean sendingViewChunks;
+    @OnlyNetEase
+    private int lastOuterChunkTick;
+    @OnlyNetEase
+    private Integer joinRecipeDeadline;
+    @OnlyNetEase
+    private int resumeWorldViewTick;
+    @OnlyNetEase
+    private Integer dimensionLoadingScreenId;
     private boolean chunkPublisherUpdatePending;
     private ChunkSubmissionGuard chunkSubmissionGuard;
     private PublisherSubmissionGuard publisherSubmissionGuard;
@@ -479,6 +498,11 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     private PlayerBlockActionData lastBlockAction;
 
     private static final int NO_SHIELD_DELAY = 10;
+    private static final int CHUNK_ORDER_INTERVAL = 20;
+    @OnlyNetEase
+    private static final int DIMENSION_LOADING_RADIUS = 5;
+    @OnlyNetEase
+    private static final int JOIN_RECIPE_TIMEOUT_TICKS = 80;
     private static final int TELEPORT_CHUNK_READY_OFFSET = 1;
     // 出生/传送额外等待列方块数据的上限(tick)，超时即放行
     // Upper bound (ticks) spawn/teleport waits for column block data before releasing
@@ -569,6 +593,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * Default kick message for flying
      */
     private static final String MSG_FLYING_NOT_ENABLED = "Flying is not enabled on this server";
+    private static final String MSG_FLAT_HEIGHT = "This flat world requires Minecraft 1.18 or newer at this location.";
 
     private boolean lockCameraInput;
 
@@ -1413,24 +1438,61 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         ++this.chunkDeliveryEpoch;
         this.chunkPublisherUpdatePending = false;
         this.pendingChunkRetries.clear();
+        this.pendingWorldPosition = null;
         if (online && this.spawned && this.protocol >= ProtocolInfo.v1_19_10) {
             this.getOrCreateChunkTransfer().rememberColumns();
+            if (PlayerChunkTransfer.needsNetEaseViewSync(this.gameVersion)) {
+                // 网易端会恢复该维度上次的地形，离开前发送的清空包无效。回到该维度时再清理。
+                // NetEase restores terrain per dimension and ignores clears on exit. Clear it on return.
+                if (this.dimensionTransfers == null) this.dimensionTransfers = new Int2ObjectOpenHashMap<>(3);
+                this.dimensionTransfers.put(this.level.getDimension(), this.chunkTransfer);
+                this.lastTeleportTick = -1;
+                this.sendingViewChunks = true;
+                this.awaitingWorldLanding |= this.usedChunks.containsValue(Boolean.TRUE);
+                // 服务器队列清空后，旧图外圈仍可能堵在网络中。连切时优先发送落脚区。
+                // Outer columns can remain in flight after the queue drains. Prioritize landings on rapid switches.
+                int tick = this.server.getTick();
+                boolean recent = this.lastOuterChunkTick != 0 && tick - this.lastOuterChunkTick <= CHUNK_ORDER_INTERVAL;
+                boolean expanding = this.lastChunkOrderState != null && this.chunkRadius > this.lastChunkOrderState.chunkRadius
+                        && this.chunkRoundTripTicks() > 1;
+                if (this.awaitingWorldLanding && (recent || expanding || this.resumeWorldViewTick != 0
+                        || !this.loadQueue.isEmpty() || this.usedChunks.containsValue(Boolean.FALSE))) {
+                    // 连切期间留出一次网络往返，避免上一张图刚恢复的外圈排到下一次传送前面。
+                    // Give the last transfer one round trip before resuming its outer columns on a slow connection.
+                    this.resumeWorldViewTick = tick + CHUNK_ORDER_INTERVAL + this.chunkRoundTripTicks();
+                }
+            }
         } else {
             this.chunkTransfer = null;
+            this.dimensionTransfers = null;
+            this.sendingViewChunks = false;
+            this.awaitingWorldLanding = false;
+            this.resumeWorldViewTick = 0;
+            this.dimensionLoadingScreenId = null;
         }
-        this.clearBlobCacheState();
+        // 已声明的缓存哈希属于连接，换图后仍可能收到缺失请求。旧图的坐标请求必须失效。
+        // A connection may report missing hashes after a switch. Retire requests tied to the old world.
+        if (online && this.blobCacheState != null && this.subChunkRequestState != null
+                && (!this.gameVersion.isNetEase() || PlayerChunkTransfer.clearsOverlappingColumns(this.gameVersion))) {
+            this.subChunkRequestState.clearChunkRequests();
+        } else {
+            this.clearBlobCacheState();
+        }
         for (long index : this.usedChunks.keySet()) {
             int chunkX = Level.getHashX(index);
             int chunkZ = Level.getHashZ(index);
             this.level.unregisterChunkLoader(this, chunkX, chunkZ);
 
-            for (Entity entity : level.getChunkEntities(chunkX, chunkZ, false).values()) {
-                if (entity != this) {
-                    if (online) {
-                        entity.despawnFrom(this);
-                    } else {
-                        entity.hasSpawned.remove(loaderId);
-                    }
+            Map<Long, Entity> chunkEntities = level.getChunkEntities(chunkX, chunkZ, false);
+            Iterator<Entity> entities = BaseFullChunk.nativeEntityScanIterator(chunkEntities);
+            if (entities == null) entities = chunkEntities.values().iterator();
+            while (entities.hasNext()) {
+                Entity entity = entities.next();
+                if (entity == this) continue;
+                if (online) {
+                    entity.despawnFrom(this);
+                } else {
+                    entity.hasSpawned.remove(loaderId);
                 }
             }
         }
@@ -1447,6 +1509,45 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         } else {
             return this.server.getDefaultLevel().getSafeSpawn();
         }
+    }
+
+    private boolean canEnterFlatPosition(Position target) {
+        Level world = target.level != null ? target.level : this.level;
+        if (this.protocol >= ProtocolInfo.v1_18_0 || world == null || !(world.getGenerator() instanceof Flat flat)) {
+            return true;
+        }
+        // 旧客户端收不到负高度区块，但已生成区块可能有玩家搭建的平台。
+        // Older clients cannot see negative sections, but players may have built a platform above them.
+        if (target.y < 1) {
+            return false;
+        }
+        if (flat.supportsLegacyHeight(target.getFloorY())) {
+            return true;
+        }
+        FullChunk chunk = world.getChunk(target.getChunkX(), target.getChunkZ(), false);
+        if (chunk == null || !chunk.isGenerated()) {
+            return false;
+        }
+        for (int y = Math.min(target.getFloorY() - 1, 255); y >= 0; y--) {
+            int[] state = chunk.getBlockState(target.getFloorX() & 15, y, target.getFloorZ() & 15);
+            if (world.isFullBlock(Block.get(state[0], state[1]))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private Position compatibleSpawn(Position target) {
+        if (canEnterFlatPosition(target)) {
+            return target;
+        }
+        Position fallback = (target.level != null ? target.level : this.level).getSafeSpawn();
+        if (canEnterFlatPosition(fallback)) {
+            return fallback;
+        }
+        this.close(this.getLeaveMessage(), MSG_FLAT_HEIGHT);
+        return null;
     }
 
     public void checkSpawnBlockPosition() {
@@ -1529,9 +1630,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
         }
 
+        // 加载期间再次传送，客户端可能丢弃新落点外围的空列。整圈发完仍未确认时再补齐。
+        // A second teleport can discard outer padding. Retry after the view drains if loading is still unconfirmed.
+        if (this.dimensionLoadingScreenId != null && this.chunkRadius < DIMENSION_LOADING_RADIUS
+                && (this.dimensionFix560 || index == Level.chunkHash(this.getChunkX(), this.getChunkZ())
+                || this.loadQueue.isEmpty() && !this.usedChunks.containsValue(Boolean.FALSE))) {
+            this.getOrCreateChunkTransfer().completeDimensionView();
+            if (!this.isChunkSubmissionContextCurrent(sourceLevel, sourceEpoch, index, tracked)) return;
+        }
+
         if (this.dimensionFix560) {
             this.dimensionFix560 = false;
-
             PlayerActionPacket playerActionPacket = new PlayerActionPacket();
             playerActionPacket.action = PlayerActionPacket.ACTION_DIMENSION_CHANGE_SUCCESS;
             playerActionPacket.entityId = this.getId();
@@ -1599,22 +1708,20 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     /**
-     * 客户端缓存（blob cache）投递是否激活：配置开 + 客户端协商支持 + 协议 ≥ v1_18_0。
-     * 未发送 ClientCacheStatusPacket 的客户端始终走全量推送。
+     * 网易端过早恢复缓存会漏装未主动请求的层。已引用的哈希仍需响应。
      * <p>
-     * Whether client blob-cache delivery is active: config on + negotiated client support
-     * + protocol ≥ v1_18_0. Clients that never send ClientCacheStatusPacket stay full-push.
+     * NetEase can drop unsolicited sections sent by hash. Existing cache misses still need answers.
      */
     public boolean isClientBlobCacheActive() {
-        return this.server.getServerConfig().chunkSettings().clientCache() && this.clientCacheSupported
+        return !this.sendingViewChunks && this.clientCacheSupported
+                && this.server.getServerConfig().chunkSettings().clientCache()
                 && this.gameVersion.getProtocol() >= ProtocolInfo.v1_18_0;
     }
 
     /**
-     * 子区块按需拉取模式：配置开 + 协议 ≥ v1_19_10（更早版本的子区块系统有方块实体渲染缺陷）。
+     * 旧协议不能正确渲染随子区块发送的方块实体。
      * <p>
-     * Sub-chunk pull mode: config on + protocol ≥ v1_19_10 (earlier sub-chunk systems
-     * render block entities incorrectly).
+     * Older clients cannot render block entities sent with individual sections.
      */
     public boolean isSubChunkPullMode() {
         return this.server.getServerConfig().chunkSettings().subChunkRequests()
@@ -1622,18 +1729,52 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     /**
-     * 仅旧世界已完整发送的列可用完整包覆盖。
+     * 已安装的拉取列不能用整列覆盖，切图或重新进入视距时需要沿用发送方式。
      * <p>
-     * Only columns previously sent in full can be replaced by another full column.
+     * Keep the previous mode on transfer or re-entry. Clients reject full replacements of pull shells.
      */
     @ApiStatus.Internal
     public boolean needsFullChunkReplacement(long index) {
         return this.chunkTransfer != null && this.chunkTransfer.needsFullColumn(index);
     }
 
+    /**
+     * 落脚区不能等待拉取，远处或高延迟时额外的往返会拖延地形加载。
+     * <p>
+     * Avoid waiting for pulls at the landing, in distant columns or on high-latency links.
+     */
+    @ApiStatus.Internal
+    public boolean prefersFullColumn(long index) {
+        if (!PlayerChunkTransfer.clearsOverlappingColumns(this.gameVersion)) return false;
+        if (this.chunkRoundTripTicks() > 1 || this.isLandingColumn(index)) return true;
+        long dx = this.getChunkX() - Level.getHashX(index);
+        long dz = this.getChunkZ() - Level.getHashZ(index);
+        return dx * dx + dz * dz > PlayerChunkTransfer.REQUIRED_VIEW_RADIUS_SQUARED;
+    }
+
+    @ApiStatus.Internal
+    public boolean isLandingColumn(long index) {
+        return Math.abs(Level.getHashX(index) - this.getChunkX()) <= TELEPORT_CHUNK_READY_OFFSET
+                && Math.abs(Level.getHashZ(index) - this.getChunkZ()) <= TELEPORT_CHUNK_READY_OFFSET;
+    }
+
     @ApiStatus.Internal
     public boolean needsPullChunkReplacement(long index) {
         return this.chunkTransfer != null && this.chunkTransfer.needsPullColumn(index);
+    }
+
+    @ApiStatus.Internal
+    public void onClientSubChunkRequest(int dimension, BlockVector3 center, List<BlockVector3> offsets) {
+        if (this.chunkTransfer == null || this.level == null || this.level.getDimension() != dimension
+                || !PlayerChunkTransfer.clearsOverlappingColumns(this.gameVersion)) return;
+        var data = this.level.getDimensionData();
+        int min = DimensionData.networkMinSectionY(data);
+        int end = min + (data.getHeight() >> 4);
+        for (BlockVector3 offset : offsets) {
+            int y = center.y + offset.y;
+            if (y < min || y >= end) continue;
+            this.chunkTransfer.retryEarlyFill(Level.chunkHash(center.x + offset.x, center.z + offset.z));
+        }
     }
 
     public void setClientCacheSupported(boolean supported) {
@@ -1649,9 +1790,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     /**
-     * 开一个列 blob 事务；pending 超限时返回 false（调用方降级全量发送）。
+     * 网易端会等旧图的缓存补发。新进入视距的列发完之前直接携带方块数据。
      * <p>
-     * Opens a chunk blob transaction; false over the pending cap (caller degrades to a full send).
+     * NetEase waits for old cache misses. Send newly visible columns inline until the view is complete.
      */
     public boolean tryOpenBlobTransaction(long[] hashes) {
         if (!this.isClientBlobCacheActive() || this.level == null) {
@@ -1677,9 +1818,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     /**
-     * 清空缓存事务与延期队列（切维度/换世界/下线时）。
+     * 连接不再需要等待缓存补发时，释放所有缓存引用。
      * <p>
-     * Clears cache transactions and the deferred queue (dimension switch / world change / quit).
+     * Release cache references when the connection no longer needs pending responses.
      */
     private void clearBlobCacheState() {
         if (this.blobCacheState != null) {
@@ -1753,10 +1894,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         return ready;
     }
 
+    private int chunkRoundTripTicks() {
+        long ping = this.networkSession == null ? 0 : this.networkSession.getPing();
+        return Math.max(0, Math.min(CHUNK_ORDER_INTERVAL, (int) Math.ceil(ping / 50.0)));
+    }
+
     protected void sendNextChunk() {
         if (!this.connected) {
             return;
         }
+        boolean waitingForSpawn = this.sendingViewChunks && this.hasSpawnChunks && !this.spawned;
+        if (waitingForSpawn && this.server.getTick() - this.lastOuterChunkTick < this.chunkRoundTripTicks()) return;
         Level sourceLevel = this.level;
         long sourceEpoch = this.chunkDeliveryEpoch;
         long sourceOrderEpoch = this.chunkOrderEpoch;
@@ -1765,6 +1913,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         boolean asyncLoad = !loadQueue.isEmpty() && sourceLevel.isAsyncChunkLoadEnabled();
         LongIterator iter = loadQueue.longIterator();
         while (iter.hasNext() && count < server.chunksPerTick) {
+            // 首次出生未确认和连切期间，旧世界的整列突发会挡住下一张地图的落点。
+            // A burst before spawn confirmation or during rapid switches can block the next landing.
+            if (count > 0 && (this.resumeWorldViewTick != 0 || waitingForSpawn)) break;
             long index = iter.nextLong();
             if (this.chunkTransfer != null && this.chunkTransfer.awaitingClear(index)) continue;
             int chunkX = Level.getHashX(index);
@@ -1828,7 +1979,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
 
         if (this.protocol >= ProtocolInfo.v1_21_60) {
-            this.server.sendRecipeList(this);
+            // 弱网下有序配方包会挡住入服传送。先给新地图留出发送窗口。
+            // The ordered recipe batch can block a join teleport on slow links. Give terrain a head start.
+            if (this.sendingViewChunks && this.chunkRoundTripTicks() > 1) {
+                this.joinRecipeDeadline = this.server.getTick() + JOIN_RECIPE_TIMEOUT_TICKS;
+            } else {
+                this.server.sendRecipeList(this);
+            }
         }
 
         this.noDamageTicks = 60;
@@ -1846,6 +2003,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         this.checkSpawnBlockPosition();
         PlayerRespawnEvent respawnEvent = new PlayerRespawnEvent(this, this.level.getSafeSpawn(dead ? this.getSpawn() : this), true);
         this.server.getPluginManager().callEvent(respawnEvent);
+        Position respawnPosition = compatibleSpawn(respawnEvent.getRespawnPosition());
+        if (respawnPosition == null) {
+            return;
+        }
 
         if (dead) {
             if (this.server.isHardcore()) {
@@ -1853,13 +2014,13 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 return;
             }
 
-            this.teleport(respawnEvent.getRespawnPosition(), null);
+            this.teleport(respawnPosition, null);
 
             if (this.protocol < ProtocolInfo.v1_13_0) {
                 RespawnPacket respawnPacket = new RespawnPacket();
-                respawnPacket.x = (float) respawnEvent.getRespawnPosition().x;
-                respawnPacket.y = (float) respawnEvent.getRespawnPosition().y;
-                respawnPacket.z = (float) respawnEvent.getRespawnPosition().z;
+                respawnPacket.x = (float) respawnPosition.x;
+                respawnPacket.y = (float) respawnPosition.y;
+                respawnPacket.z = (float) respawnPosition.z;
                 this.dataPacket(respawnPacket);
             }
 
@@ -1867,7 +2028,6 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.foodData.setLevel(20, 20);
             this.sendData(this);
         } else {
-            Position respawnPosition = respawnEvent.getRespawnPosition();
             this.setPosition(respawnPosition);
             this.sendPosition(respawnPosition, yaw, pitch, MovePlayerPacket.MODE_RESET);
             this.forceMovement = this.teleportPosition = Location.fromObject(respawnPosition, respawnPosition.level, yaw, pitch, headYaw);
@@ -1885,6 +2045,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.getLevel().sendWeather(this);
         }
 
+        this.finishFirstSpawn();
+    }
+
+    private void finishFirstSpawn() {
         this.spawned = true;
 
         this.sendMovementSpeed();
@@ -1937,10 +2101,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                     String latest = "git-" + JsonParser.parseReader(content).getAsJsonObject().get("sha").getAsString().substring(0, 7);
                     content.close();
 
-                    if (Nukkit.getBranch().equals("master")) {
-                        if (!server.getNukkitVersion().equals(latest) && !server.getNukkitVersion().equals("git-null")) {
-                            this.sendMessage("§c[Nukkit-MOT][Update] §eThere is a new build of §cNukkit§3-§dMOT §eavailable! Current: " + server.getNukkitVersion() + " Latest: " + latest);
-                        }
+                    if (Nukkit.getBranch().equals("master") && !server.getNukkitVersion().equals(latest)
+                            && !server.getNukkitVersion().equals("git-null")) {
+                        this.sendMessage("§c[Nukkit-MOT][Update] §eThere is a new build of §cNukkit§3-§dMOT §eavailable! Current: " + server.getNukkitVersion() + " Latest: " + latest);
                     }
                 } catch (Exception ignore) {
                 }
@@ -1948,34 +2111,97 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
     }
 
+    // 弱网下，插件可能先扩大视距再切图。等一个往返，避免把旧图的外围列排在新落点之前。
+    // Plugins can expand the radius before teleporting. Give a slow link one round trip before filling the old world.
+    @OnlyNetEase
+    private boolean deferViewExpansion() {
+        ChunkOrderState old = this.lastChunkOrderState;
+        return old != null && this.spawned && old.spawned && old.chunkRadius < this.chunkRadius
+                && old.level == this.level && old.deliveryEpoch == this.chunkDeliveryEpoch
+                && old.centerX == this.getChunkX() && old.centerZ == this.getChunkZ()
+                && this.teleportPosition == null && !this.sendingViewChunks
+                && PlayerChunkTransfer.needsNetEaseViewSync(this.gameVersion)
+                && this.chunkRoundTripTicks() > 1;
+    }
+
     protected boolean orderChunks() {
-        if (!this.connected) {
-            return false;
-        }
+        if (!this.connected) return false;
 
         Level sourceLevel = this.level;
         long sourceEpoch = this.chunkDeliveryEpoch;
-        int centerX = (int) this.x >> 4;
-        int centerZ = (int) this.z >> 4;
+        int centerX = this.getChunkX();
+        int centerZ = this.getChunkZ();
         int radius = spawned ? this.chunkRadius : Math.max(this.chunkRadius, server.c_s_spawnThreshold);
+        int nextOrder = CHUNK_ORDER_INTERVAL;
+        if (this.resumeWorldViewTick != 0) {
+            int remaining = this.resumeWorldViewTick - this.server.getTick();
+            if (remaining > 0) {
+                // 圆形队列须包含落脚区的四角。对客户端发布的视距不变。
+                // Include all four landing corners in the circular queue without shrinking the published view.
+                radius = Math.min(radius, TELEPORT_CHUNK_READY_OFFSET + 1);
+                nextOrder = remaining - 1;
+            } else {
+                this.resumeWorldViewTick = 0;
+                // 插件可设极小视距，恢复整圈时半径可能不变。Small plugin views may have the same radius.
+                this.chunkOrderDirty = true;
+            }
+        } else if (this.deferViewExpansion()) {
+            radius = this.lastChunkOrderState.orderRadius;
+            nextOrder = this.chunkRoundTripTicks();
+        }
         ChunkOrderState orderState = new ChunkOrderState(sourceLevel, sourceEpoch, centerX, centerZ,
                 this.chunkRadius, radius, this.spawned);
         // Scan pending sends only when all constant-time checks would allow skipping.
         if (shouldSkipChunkOrdering(this.loadQueue.isEmpty(), this.chunkOrderDirty,
                 this.pendingChunkRetries.isEmpty(), true, this.chunkPublisherUpdatePending,
                 orderState, this.lastChunkOrderState) && !this.usedChunks.containsValue(Boolean.FALSE)) {
-            this.nextChunkOrderRun = 20;
+            this.nextChunkOrderRun = nextOrder;
             return true;
         }
 
         this.chunkOrderDirty = false;
         this.lastChunkOrderState = orderState;
         long sourceOrderEpoch = ++this.chunkOrderEpoch;
-        this.nextChunkOrderRun = 20;
+        this.nextChunkOrderRun = nextOrder;
         this.lastOrderChunkX = centerX;
         this.lastOrderChunkZ = centerZ;
         this.lastOrderYaw = this.yaw;
 
+        Long2ObjectOpenHashMap<Boolean> lastChunk = this.queueViewChunks(centerX, centerZ, radius);
+        // 即使只走过一条区块边界，缓存补发也可能堵住下一张图的落脚列。
+        // Cache misses from even a single view shift can stall the next world's landing column.
+        if (!this.loadQueue.isEmpty() && PlayerChunkTransfer.needsNetEaseViewSync(this.gameVersion)) {
+            this.sendingViewChunks = true;
+        }
+        if (this.resumeWorldViewTick != 0) {
+            this.loadQueue.removeIf((long index) -> !this.isLandingColumn(index));
+        }
+        LongIterator keys = lastChunk.keySet().iterator();
+        while (keys.hasNext()) {
+            long index = keys.nextLong();
+            this.unloadChunk(Level.getHashX(index), Level.getHashZ(index));
+            if (!this.connected || this.level != sourceLevel || this.chunkDeliveryEpoch != sourceEpoch
+                    || this.chunkOrderEpoch != sourceOrderEpoch) return true;
+        }
+        if (this.chunkTransfer != null) {
+            this.chunkTransfer.clearOutsideView();
+            if (!this.connected || this.level != sourceLevel || this.chunkDeliveryEpoch != sourceEpoch
+                    || this.chunkOrderEpoch != sourceOrderEpoch) return true;
+        }
+
+        if (this.protocol >= ProtocolInfo.v1_8_0) {
+            if (this.chunkPublisherUpdatePending || !loadQueue.isEmpty() || !lastChunk.isEmpty()) {
+                NetworkChunkPublisherUpdatePacket packet = new NetworkChunkPublisherUpdatePacket();
+                packet.position = this.asBlockVector3();
+                packet.radius = this.chunkPublisherRadius();
+                this.sendChunkViewPacket(packet);
+            }
+        }
+
+        return true;
+    }
+
+    private Long2ObjectOpenHashMap<Boolean> queueViewChunks(int centerX, int centerZ, int radius) {
         loadQueue.clear();
         Long2ObjectOpenHashMap<Boolean> lastChunk = new Long2ObjectOpenHashMap<>(this.usedChunks);
 
@@ -2041,31 +2267,26 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         outFov.clear();
         if (inFov.elements().length <= 1024) this.inFovScratch = inFov;
         if (outFov.elements().length <= 1024) this.outFovScratch = outFov;
+        return lastChunk;
+    }
 
-        if (this.chunkTransfer != null) {
-            this.chunkTransfer.clearOutsideView();
-            if (!this.connected || this.level != sourceLevel || this.chunkDeliveryEpoch != sourceEpoch
-                    || this.chunkOrderEpoch != sourceOrderEpoch) return true;
+    private int chunkPublisherRadius() {
+        // 加载期间移动发布中心会让客户端淘汰它仍在等待的外围列。
+        // Moving the publisher while loading can evict outer columns the client still needs.
+        int radius = this.dimensionLoadingScreenId == null ? this.chunkRadius : Math.max(DIMENSION_LOADING_RADIUS, this.chunkRadius);
+        return radius << 4;
+    }
+
+    @OnlyNetEase
+    @ApiStatus.Internal
+    public void finishDimensionLoading(int screenId) {
+        if (this.dimensionLoadingScreenId == null || this.dimensionLoadingScreenId != screenId) return;
+        this.dimensionLoadingScreenId = null;
+        this.chunkTransfer.finishDimensionView();
+        if (this.chunkRadius < DIMENSION_LOADING_RADIUS) {
+            this.chunkPublisherUpdatePending = true;
+            this.nextChunkOrderRun = 0;
         }
-
-        LongIterator keys = lastChunk.keySet().iterator();
-        while (keys.hasNext()) {
-            index = keys.nextLong();
-            this.unloadChunk(Level.getHashX(index), Level.getHashZ(index));
-            if (!this.connected || this.level != sourceLevel || this.chunkDeliveryEpoch != sourceEpoch
-                    || this.chunkOrderEpoch != sourceOrderEpoch) return true;
-        }
-
-        if (this.protocol >= ProtocolInfo.v1_8_0) {
-            if (this.chunkPublisherUpdatePending || !loadQueue.isEmpty() || !lastChunk.isEmpty()) {
-                NetworkChunkPublisherUpdatePacket packet = new NetworkChunkPublisherUpdatePacket();
-                packet.position = this.asBlockVector3();
-                packet.radius = this.chunkRadius << 4;
-                this.sendChunkViewPacket(packet);
-            }
-        }
-
-        return true;
     }
 
     // 清理旧列不能计入新区块或传送就绪条件 / Clearing old terrain must not advance teleport readiness.
@@ -2148,6 +2369,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         }
         PublisherSubmissionGuard publisherGuard = this.publisherSubmissionGuard;
         if (publisherGuard != null && publisherGuard.packet != packet) publisherGuard = null;
+        Location landing = this.awaitingWorldLanding
+                && packet instanceof MovePlayerPacket move && this.isWorldLandingPosition(move) ? this.teleportPosition : null;
         packet = packet.clone();
         packet.protocol = this.protocol;
         packet.gameVersion = this.gameVersion;
@@ -2172,8 +2395,21 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             log.trace("Outbound {}: {}", this.getName(), packet);
         }
 
-        this.networkSession.sendPacket(packet);
+        if (landing != null) {
+            if (!this.connected || this.teleportPosition != landing || this.level != landing.level) return false;
+            this.pendingWorldPosition = (MovePlayerPacket) packet;
+        } else {
+            this.networkSession.sendPacket(packet);
+        }
         return true;
+    }
+
+    @OnlyNetEase
+    private boolean isWorldLandingPosition(MovePlayerPacket move) {
+        return !this.dimensionFix560 && this.teleportPosition != null && move.eid == this.getId()
+                && (move.mode == MovePlayerPacket.MODE_TELEPORT || move.mode == MovePlayerPacket.MODE_RESET)
+                && move.x == (float) this.teleportPosition.x && move.z == (float) this.teleportPosition.z
+                && move.y == (float) (this.teleportPosition.y + this.getBaseOffset());
     }
 
     public int dataPacket(DataPacket packet, boolean needACK) {
@@ -2330,7 +2566,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             level = ((Position) pos).getLevel();
         }
         this.spawnPosition = new Position(pos.x, pos.y, pos.z, level);
-        this.sendSpawnPos((int) pos.x, (int) pos.y, (int) pos.z, level.getDimension());
+        this.sendSpawnPos(this.spawnPosition);
     }
 
     /**
@@ -2353,26 +2589,17 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                 level = this.level;
             }
             this.spawnBlockPosition = new Position(spawnBlock.x, spawnBlock.y, spawnBlock.z, level);
-            SetSpawnPositionPacket pk = new SetSpawnPositionPacket();
-            pk.spawnType = SetSpawnPositionPacket.TYPE_PLAYER_SPAWN;
-            pk.x = this.spawnBlockPosition.getFloorX();
-            pk.y = this.spawnBlockPosition.getFloorY();
-            pk.z = this.spawnBlockPosition.getFloorZ();
-            pk.dimension = this.spawnBlockPosition.level.getDimension();
-            this.dataPacket(pk);
+            this.sendSpawnPos(this.spawnBlockPosition);
         }
     }
 
-    /**
-     * Internal: Send player spawn position
-     */
-    private void sendSpawnPos(int x, int y, int z, int dimension) {
+    private void sendSpawnPos(Position pos) {
         SetSpawnPositionPacket pk = new SetSpawnPositionPacket();
         pk.spawnType = SetSpawnPositionPacket.TYPE_PLAYER_SPAWN;
-        pk.x = x;
-        pk.y = y;
-        pk.z = z;
-        pk.dimension = dimension;
+        pk.x = pos.getFloorX();
+        pk.y = pos.getFloorY();
+        pk.z = pos.getFloorZ();
+        pk.dimension = pos.level.getDimension();
         this.dataPacket(pk);
     }
 
@@ -2886,6 +3113,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     @Override
     protected void checkBlockCollision() {
         if (this.isSpectator()) {
+            this.tickEndPortal(false);
             if (this.blocksAround == null) {
                 this.blocksAround = new ArrayList<>();
             }
@@ -2931,54 +3159,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         this.setDataFlag(DATA_FLAGS_EXTENDED, DATA_FLAG_OVER_SCAFFOLDING, !scaffoldingUnder.isEmpty());
 
-        if (endPortal) {
-            inEndPortalTicks++;
-        } else {
-            this.inEndPortalTicks = 0;
-        }
-
-        if (server.endEnabled && inEndPortalTicks == 1) {
-            EntityPortalEnterEvent ev = new EntityPortalEnterEvent(this, EntityPortalEnterEvent.PortalType.END);
-            this.getServer().getPluginManager().callEvent(ev);
-
-            if (!ev.isCancelled()) {
-                int oldDimension = this.getLevel().getDimension();
-                if (oldDimension == Level.DIMENSION_THE_END) {
-                    if (server.vanillaPortals && this.getSpawn().getLevel().getDimension() == Level.DIMENSION_OVERWORLD) {
-                        this.teleport(this.getSpawn(), TeleportCause.END_PORTAL);
-                    } else {
-                        this.teleport(this.getServer().getDefaultLevel().getSafeSpawn(), TeleportCause.END_PORTAL);
-                    }
-                } else {
-                    Level end = this.getServer().getLevelByName("the_end");
-                    if (end != null) {
-                        Vector3 endSpawn = End.spawnPoint();
-                        Position pos = new Position(endSpawn.getX() + 0.5, endSpawn.getY() - 1, endSpawn.getZ() + 0.5, end);
-
-                        FullChunk chunk = end.getChunk(pos.getChunkX(), pos.getChunkZ(), false);
-                        if (chunk == null || !(chunk.isGenerated() || chunk.isPopulated())) {
-                            end.populateChunk(pos.getChunkX(), pos.getChunkZ(), true);
-
-                            int x = pos.getFloorX();
-                            int y = pos.getFloorY();
-                            int z = pos.getFloorZ();
-                            for (int xx = x - 2; xx < x + 3; xx++) {
-                                for (int zz = z - 2; zz < z + 3; zz++)  {
-                                    end.setBlockAt(xx, y - 1, zz, BlockID.OBSIDIAN);
-                                    for (int yy = y; yy < y + 4; yy++) {
-                                        end.setBlockAt(xx, yy, zz, BlockID.AIR);
-                                    }
-                                }
-                            }
-                        }
-
-                        if (this.teleport(pos, TeleportCause.END_PORTAL) && oldDimension == Level.DIMENSION_OVERWORLD) {
-                            this.awardAchievement("theEnd");
-                        }
-                    }
-                }
-            }
-        }
+        this.tickEndPortal(endPortal);
 
         if (netherPortal) {
             this.inPortalTicks++;
@@ -4343,8 +4524,8 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         nowLevel.providerLock.readLock().lock();
 
         try {
-            int curChunkX = (int) this.x >> 4;
-            int curChunkZ = (int) this.z >> 4;
+            int curChunkX = this.getChunkX();
+            int curChunkZ = this.getChunkZ();
             // 跨区块或转向>45° 立即重排(等价 PNX),不等 nextChunkOrderRun
             // Reorder on cross-chunk or turn>45° (cf. PNX), not waiting for nextChunkOrderRun
             boolean crossedChunk = curChunkX != this.lastOrderChunkX || curChunkZ != this.lastOrderChunkZ;
@@ -4376,8 +4557,38 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             if (!this.loadQueue.isEmpty() || !this.spawned) {
                 this.sendNextChunk();
             }
+            if (this.teleportPosition != null && this.spawned && this.level == nowLevel
+                    && (this.awaitingWorldLanding || nowLevel.tickRateCounter > 1)) {
+                nowLevel.sendPendingLandingChunk(this);
+            }
+            // 先发落脚列，防止客户端在旧地形上预测移动。未生成的列不能阻塞传送。
+            // Send the landing column before movement prediction starts, without waiting for ungenerated terrain.
+            if (this.pendingWorldPosition != null && this.level == nowLevel) {
+                MovePlayerPacket position = this.pendingWorldPosition;
+                this.pendingWorldPosition = null;
+                this.networkSession.sendPacket(position);
+                // 网易端对同维度切图也会确认传送。此前的旧坐标若触发重置，修正包会在落地后再次抬高玩家。
+                // NetEase acknowledges same-dimension transfers. Resets for stale input can bounce the player after landing.
+                if (position.mode == MovePlayerPacket.MODE_TELEPORT) this.lastTeleportTick = this.server.getTick();
+            }
         } finally {
             nowLevel.providerLock.readLock().unlock();
+        }
+        if (this.level == nowLevel) this.finishViewDelivery();
+    }
+
+    @OnlyNetEase
+    void finishViewDelivery() {
+        if (!this.connected) return;
+        if (this.sendingViewChunks && this.spawned && this.resumeWorldViewTick == 0
+                && this.loadQueue.isEmpty() && !this.usedChunks.containsValue(Boolean.FALSE)
+                && (this.chunkTransfer == null || !this.chunkTransfer.hasPendingRefreshes())) {
+            this.sendingViewChunks = false;
+        }
+        if (this.joinRecipeDeadline != null && (!this.sendingViewChunks
+                || this.server.getTick() - this.joinRecipeDeadline >= 0)) {
+            this.joinRecipeDeadline = null;
+            this.server.sendRecipeList(this);
         }
     }
 
@@ -4392,6 +4603,73 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
         Vector2 dV = this.getDirectionPlane();
         return (dV.dot(new Vector2(pos.x, pos.z)) - dV.dot(new Vector2(this.x, this.z))) >= -maxDiff;
+    }
+
+    private void tickEndPortal(boolean touching) {
+        if (!touching || !this.server.endEnabled) {
+            this.inEndPortalTicks = 0;
+            this.pendingEndPortalOrigin = null;
+            return;
+        }
+        if (++this.inEndPortalTicks == 1) {
+            this.pendingEndPortalOrigin = this.level;
+            EntityPortalEnterEvent event = new EntityPortalEnterEvent(this, EntityPortalEnterEvent.PortalType.END);
+            this.server.getPluginManager().callEvent(event);
+            if (event.isCancelled()) {
+                this.pendingEndPortalOrigin = null;
+            }
+        }
+        if (this.pendingEndPortalOrigin == null) {
+            return;
+        }
+        if (this.pendingEndPortalOrigin != this.level || !this.isOnline() || !this.isAlive() || this.isSpectator()) {
+            this.pendingEndPortalOrigin = null;
+            return;
+        }
+        if (this.level.getDimension() == Level.DIMENSION_THE_END) {
+            this.pendingEndPortalOrigin = null;
+            if (this.server.vanillaPortals && this.getSpawn().getLevel().getDimension() == Level.DIMENSION_OVERWORLD) {
+                this.teleport(this.getSpawn(), TeleportCause.END_PORTAL);
+            } else {
+                this.teleport(this.server.getDefaultLevel().getSafeSpawn(), TeleportCause.END_PORTAL);
+            }
+            return;
+        }
+        this.enterEnd(this.level);
+    }
+
+    private void enterEnd(Level origin) {
+        Level end = this.server.getLevelByName("the_end");
+        if (end == null || end.getProvider() == null) {
+            this.pendingEndPortalOrigin = null;
+            return;
+        }
+        Vector3 spawn = End.spawnPoint();
+        int x = spawn.getFloorX();
+        int z = spawn.getFloorZ();
+        for (int cx = (x - 2) >> 4; cx <= (x + 2) >> 4; cx++) {
+            for (int cz = (z - 2) >> 4; cz <= (z + 2) >> 4; cz++) {
+                if (!end.populateChunk(cx, cz, true) || this.pendingEndPortalOrigin != origin) {
+                    return;
+                }
+            }
+        }
+        this.pendingEndPortalOrigin = null;
+        Position destination = new Position(x + 0.5, spawn.y - 1, z + 0.5, end);
+        if (!this.teleport(destination, TeleportCause.END_PORTAL) || this.level != end
+                || this.x != destination.x || this.z != destination.z || Math.abs(this.y - destination.y) > 0.0001) {
+            return;
+        }
+        if (!this.namedTag.getBoolean("HasEnteredEnd")) {
+            // 旧存档可能只有成就记录。 / Older saves may only have the achievement.
+            if (!this.hasAchievement("theEnd")) {
+                new PopulatorEndPlatform().place(end);
+            }
+            this.namedTag.putBoolean("HasEnteredEnd", true);
+        }
+        if (origin.getDimension() == Level.DIMENSION_OVERWORLD) {
+            this.awardAchievement("theEnd");
+        }
     }
 
     private boolean canInteractEntity(Vector3 pos, double maxDistance) {
@@ -4708,6 +4986,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             return;
         }
 
+        Position loginPosition = compatibleSpawn(this);
+        if (loginPosition == null) {
+            return;
+        }
+        if (loginPosition != this) {
+            this.setPosition(loginPosition);
+            this.forceMovement = this.teleportPosition = this.getLocation();
+        }
+
         if (this.protocol < ProtocolInfo.v1_2_0) {
             this.completeLegacyLoginSequence();
             return;
@@ -4740,9 +5027,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         startGamePacket.dimension = (byte) (this.level.getDimension() & 0xff);
         startGamePacket.worldGamemode = this.getClientFriendlyGamemode(this.gamemode);
         startGamePacket.difficulty = this.server.getDifficulty();
-        startGamePacket.spawnX = (int) this.x;
-        startGamePacket.spawnY = (int) this.y;
-        startGamePacket.spawnZ = (int) this.z;
+        startGamePacket.spawnX = this.getFloorX();
+        startGamePacket.spawnY = this.getFloorY();
+        startGamePacket.spawnZ = this.getFloorZ();
         startGamePacket.commandsEnabled = this.enableClientCommand;
         startGamePacket.experiments.addAll(this.getExperiments());
         startGamePacket.gameRules = this.getLevel().getGameRules();
@@ -4851,7 +5138,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             }
 
             if (this.protocol >= ProtocolInfo.v1_16_100) {
-                this.sendSpawnPos((int) this.x, (int) this.y, (int) this.z, this.level.getDimension());
+                this.sendSpawnPos(this);
             }
             this.getLevel().sendTime(this);
 
@@ -4947,9 +5234,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         startGamePacket.dimension = (byte) (this.level.getDimension() & 0xff);
         startGamePacket.worldGamemode = this.getClientFriendlyGamemode(this.gamemode);
         startGamePacket.difficulty = this.server.getDifficulty();
-        startGamePacket.spawnX = (int) spawnPosition.x;
-        startGamePacket.spawnY = (int) spawnPosition.y;
-        startGamePacket.spawnZ = (int) spawnPosition.z;
+        startGamePacket.spawnX = spawnPosition.getFloorX();
+        startGamePacket.spawnY = spawnPosition.getFloorY();
+        startGamePacket.spawnZ = spawnPosition.getFloorZ();
         startGamePacket.hasAchievementsDisabled = true;
         startGamePacket.dayCycleStopTime = -1;
         startGamePacket.eduMode = false;
@@ -7053,6 +7340,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
                             }
 
                             EntityDamageByEntityEvent entityDamageByEntityEvent = new EntityDamageByEntityEvent(this, target, DamageCause.ENTITY_ATTACK, damage, knockBack, enchantments);
+                            entityDamageByEntityEvent.setHitPosition(useItemOnEntityData.clickPos);
                             entityDamageByEntityEvent.setBreakShield(item.canBreakShield());
                             if (this.isSpectator()) {
                                 entityDamageByEntityEvent.setCancelled();
@@ -7528,7 +7816,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         if (loaded == null) {
             return false;
         }
-        for (int layer = 0; layer <= 1; layer++) {
+        for (BlockLayer layer : BlockLayer.values()) {
             // Packet listeners may teleport the player or replace/unload the chunk synchronously.
             if (this.level != origin || origin.getChunkIfLoaded(pos.getFloorX() >> 4, pos.getFloorZ() >> 4) != loaded) {
                 return false;
@@ -8256,9 +8544,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.namedTag.putString("Level", this.level.getFolderName());
             if (this.spawnPosition != null && this.spawnPosition.getLevel() != null) {
                 this.namedTag.putString("SpawnLevel", this.spawnPosition.getLevel().getFolderName());
-                this.namedTag.putInt("SpawnX", (int) this.spawnPosition.x);
-                this.namedTag.putInt("SpawnY", (int) this.spawnPosition.y);
-                this.namedTag.putInt("SpawnZ", (int) this.spawnPosition.z);
+                this.namedTag.putInt("SpawnX", this.spawnPosition.getFloorX());
+                this.namedTag.putInt("SpawnY", this.spawnPosition.getFloorY());
+                this.namedTag.putInt("SpawnZ", this.spawnPosition.getFloorZ());
             }
 
             if (spawnBlockPosition == null) {
@@ -8602,7 +8890,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         PlayerRespawnEvent playerRespawnEvent = new PlayerRespawnEvent(this, this.getSpawn());
         this.server.getPluginManager().callEvent(playerRespawnEvent);
 
-        Position respawnPos = playerRespawnEvent.getRespawnPosition();
+        Position respawnPos = compatibleSpawn(playerRespawnEvent.getRespawnPosition());
+        if (respawnPos == null) {
+            return;
+        }
 
         this.teleport(respawnPos, null);
 
@@ -9027,35 +9318,33 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * must also have dispatched its block data.
      */
     protected boolean checkTeleportPosition() {
-        if (this.teleportPosition != null) {
-            int chunkX = (int) this.teleportPosition.x >> 4;
-            int chunkZ = (int) this.teleportPosition.z >> 4;
+        if (this.teleportPosition == null) return false;
+        int chunkX = this.teleportPosition.getChunkX();
+        int chunkZ = this.teleportPosition.getChunkZ();
 
-            int chunkSendRadius = Math.max(0, this.spawned ? this.chunkRadius : Math.max(this.chunkRadius, this.server.c_s_spawnThreshold));
-            int maxChunkOffset = Math.min(TELEPORT_CHUNK_READY_OFFSET, chunkSendRadius);
-            long chunkSendRadiusSqr = (long) chunkSendRadius * chunkSendRadius;
-            int tick = this.server.getTick();
-            for (int X = -maxChunkOffset; X <= maxChunkOffset; ++X) {
-                for (int Z = -maxChunkOffset; Z <= maxChunkOffset; ++Z) {
-                    if ((long) X * X + (long) Z * Z > chunkSendRadiusSqr) {
-                        continue;
-                    }
-                    long index = Level.chunkHash(chunkX + X, chunkZ + Z);
-                    if (!this.usedChunks.containsKey(index) || !this.usedChunks.get(index)) {
-                        return false;
-                    }
-                    if (!this.isColumnDataReady(index, tick)) {
-                        return false;
-                    }
+        int chunkSendRadius = Math.max(0, this.spawned ? this.chunkRadius : Math.max(this.chunkRadius, this.server.c_s_spawnThreshold));
+        int maxChunkOffset = Math.min(TELEPORT_CHUNK_READY_OFFSET, chunkSendRadius);
+        long chunkSendRadiusSqr = (long) chunkSendRadius * chunkSendRadius;
+        int tick = this.server.getTick();
+        for (int X = -maxChunkOffset; X <= maxChunkOffset; ++X) {
+            for (int Z = -maxChunkOffset; Z <= maxChunkOffset; ++Z) {
+                if ((long) X * X + (long) Z * Z > chunkSendRadiusSqr) {
+                    continue;
+                }
+                long index = Level.chunkHash(chunkX + X, chunkZ + Z);
+                if (!this.usedChunks.containsKey(index) || !this.usedChunks.get(index)) {
+                    return false;
+                }
+                if (!this.isColumnDataReady(index, tick)) {
+                    return false;
                 }
             }
-
-            this.spawnToAll();
-            this.teleportPosition = null;
-            return true;
         }
 
-        return false;
+        this.spawnToAll();
+        this.teleportPosition = null;
+        this.awaitingWorldLanding = false;
+        return true;
     }
 
     /**
@@ -9093,11 +9382,20 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     private void trackColumnSent(long index, LevelChunkPacket shell) {
         PlayerSubChunkRequestState state = this.subChunkRequestState;
         if (state == null) return;
-        state.onColumnSent(index, this.server == null ? 0 : this.server.getTick(), shell != null);
-        if (shell != null && PlayerChunkTransfer.clearsOverlappingColumns(this.getGameVersion())) {
-            state.rememberAdvertisedSections(index, this.level.getDimensionData(), shell.subChunkLimit);
+        int tick = this.server == null ? 0 : this.server.getTick();
+        if (this.sendingViewChunks && !this.isLandingColumn(index)) {
+            this.lastOuterChunkTick = tick;
         }
-        if (this.chunkTransfer != null) this.chunkTransfer.onColumnSent(index, shell);
+        state.onColumnSent(index, tick, shell != null);
+        if (shell != null && PlayerChunkTransfer.clearsOverlappingColumns(this.getGameVersion())) {
+            // 网易端还会在上限位置生成碰撞占位块。NetEase also installs a placeholder at the limit.
+            int limit = shell.subChunkLimit;
+            if (this.gameVersion.isNetEase() && limit >= 0) limit++;
+            state.rememberAdvertisedSections(index, this.level.getDimensionData(), limit);
+            this.getOrCreateChunkTransfer().onColumnSent(index, shell);
+        } else if (this.chunkTransfer != null) {
+            this.chunkTransfer.onColumnSent(index, shell);
+        }
     }
 
     protected void sendPlayStatus(int status) {
@@ -9113,6 +9411,15 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         } else {
             this.dataPacket(pk);
         }
+    }
+
+    @ApiStatus.Internal
+    public boolean checkTeleportDestination(Position target) {
+        if (canEnterFlatPosition(target)) {
+            return true;
+        }
+        this.sendMessage(MSG_FLAT_HEIGHT);
+        return false;
     }
 
     @Override
@@ -9144,7 +9451,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
             this.lastYaw = this.yaw;
             this.lastPitch = this.pitch;
 
-            if (from.getLevel() == to.getLevel()) { //TODO 跨世界时客户端不发flag，我们无法正确排除错误移动包
+            if (from.getLevel() == to.getLevel()) {
                 this.lastTeleportTick = this.server.getTick();
             }
             this.teleportPosition = this.getLocation();
@@ -9175,6 +9482,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     }
 
     private void cancelPendingPortalTransfer() {
+        this.pendingEndPortalOrigin = null;
         // 已完成的传送已清空目标，保留其计时以避免在出口立即回传。
         // Completed transfers have no target; preserve their timer to prevent an immediate return trip.
         if (this.portalPos != null) {
@@ -9211,6 +9519,9 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
     public void teleportImmediate(Location location, TeleportCause cause) {
         Location from = this.getLocation();
         if (super.teleport(location.add(0, 0.00001, 0), cause)) {
+            // 立即传送会自行重置位置，不能让本次换维度抑制下一次普通传送。
+            // This transfer sends its own reset. Do not suppress the next regular teleport.
+            this.dimensionChangeInProgress = false;
             this.cancelPendingPortalTransfer();
             this.removeAllWindows();
             this.formOpen = false;
@@ -9228,7 +9539,10 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
 
             this.teleportPosition = this.getLocation();
             this.forceMovement = this.teleportPosition.clone();
-            this.sendPosition(this.forceMovement, MovePlayerPacket.MODE_RESET);
+            // 网易端以重置模式切图时，会沿用旧地形预测下一步移动。
+            // NetEase can predict the next step against old terrain when a world transfer uses reset mode.
+            boolean worldTeleport = this.awaitingWorldLanding && !this.dimensionFix560 && from.level != this.level;
+            this.sendPosition(this.forceMovement, worldTeleport ? MovePlayerPacket.MODE_TELEPORT : MovePlayerPacket.MODE_RESET);
 
             this.resetFallDistance();
             this.orderChunks();
@@ -9807,7 +10121,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * @param dimension dimension id
      */
     public void setDimension(int dimension) {
-        this.chunkTransfer = null;
+        this.chunkTransfer = this.dimensionTransfers == null ? null : this.dimensionTransfers.remove(dimension);
         this.dimensionChangeInProgress = true;
 
         ChangeDimensionPacket changeDimensionPacket = new ChangeDimensionPacket();
@@ -9816,12 +10130,16 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
         changeDimensionPacket.y = (float) this.y;
         changeDimensionPacket.z = (float) this.z;
         changeDimensionPacket.respawn = !this.isAlive();
+        this.dimensionLoadingScreenId = this.spawned && PlayerChunkTransfer.needsNetEaseViewSync(this.gameVersion)
+                ? (int) this.chunkDeliveryEpoch : null;
+        if (this.dimensionLoadingScreenId != null) this.getOrCreateChunkTransfer().beginDimensionView();
+        changeDimensionPacket.loadingScreenId = this.dimensionLoadingScreenId;
         this.dataPacket(changeDimensionPacket);
 
         if (this.protocol >= ProtocolInfo.v1_8_0) {
             NetworkChunkPublisherUpdatePacket pk0 = new NetworkChunkPublisherUpdatePacket();
-            pk0.position = new BlockVector3((int) this.x, (int) this.y, (int) this.z);
-            pk0.radius = this.chunkRadius << 4;
+            pk0.position = this.asBlockVector3();
+            pk0.radius = this.chunkPublisherRadius();
             this.sendChunkViewPacket(pk0);
         }
 
