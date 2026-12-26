@@ -22,6 +22,8 @@ public abstract class DataPacket extends BinaryStream implements Cloneable {
     public GameVersion gameVersion = GameVersion.getLastVersion();
 
     public volatile boolean isEncoded = false;
+    /** Server receive time (System.nanoTime) of an inbound packet, used to order game handling. */
+    public transient long receivedNanos;
     private int channel = Network.CHANNEL_NONE;
 
     public int packetId() {

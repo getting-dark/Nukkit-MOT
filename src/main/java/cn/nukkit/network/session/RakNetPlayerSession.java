@@ -43,7 +43,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 @Log4j2
-public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage> implements NetworkPlayerSession {
+public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage> implements NetworkPlayerSession, InboundSession {
 
     private static final ThreadLocal<Sha256> HASH_LOCAL = ThreadLocal.withInitial(Natives.SHA_256);
     private static final ThreadLocal<byte[]> CHECKSUM_LOCAL = ThreadLocal.withInitial(() -> new byte[8]);
@@ -153,6 +153,7 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
         if (this.disconnectReason != null) {
             return;
         }
+        long receivedNanos = System.nanoTime();
         ByteBuf buffer = msg.content();
         short packetId = buffer.readUnsignedByte();
         if (packetId == 0xfe) {
@@ -220,7 +221,7 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
             }
             byte[] packetBuffer = new byte[payloadBytes];
             buffer.readBytes(packetBuffer);
-            if (!this.inboundBacklog.offer(packetBuffer, ci, receivedCompression)) {
+            if (!this.inboundBacklog.offer(packetBuffer, ci, receivedCompression, receivedNanos)) {
                 // Disconnect may close the backlog while the event loop copies this frame.
                 return;
             }
@@ -407,6 +408,12 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
         }
     }
 
+    @Override
+    public DataPacket peekInbound() {
+        return this.inbound.peek();
+    }
+
+    @Override
     public InboundDrain serverTick(int packetBudget, long byteBudget) {
         DataPacket packet;
         int handled = 0;
@@ -1014,6 +1021,9 @@ public class RakNetPlayerSession extends SimpleChannelInboundHandler<RakMessage>
             InboundBatchDecodeResult decoded = this.processInboundBatch(batch.payload(), batch.prefixed(), batch.compression());
             this.settleIngressBudget(decoded.workBytes(), decoded.framedPackets(), nowNanos);
             if (decoded.success()) {
+                for (DataPacket packet : decoded.packets()) {
+                    packet.receivedNanos = batch.receivedNanos();
+                }
                 if (!this.enqueueDecodedBatch(decoded.packets())) {
                     // At most one legal batch: 1300 packets / 6 MiB. Later batches stay encoded.
                     this.inboundBacklog.holdDecoded(decoded.packets());

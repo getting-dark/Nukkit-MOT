@@ -1,5 +1,7 @@
 package cn.nukkit.network;
 
+import cn.nukkit.network.session.InboundDrainer;
+import cn.nukkit.network.session.InboundSession;
 import cn.nukkit.*;
 import cn.nukkit.network.process.DataPacketManager;
 import cn.nukkit.network.protocol.*;
@@ -157,9 +159,14 @@ public class Network {
     }
 
     public void processInterfaces() {
+        List<InboundSession> sessions = new ArrayList<>();
+        int participants = 0;
         for (SourceInterface interfaz : this.interfaces) {
             try {
                 interfaz.process();
+                if (interfaz.collectInbound(sessions)) {
+                    participants++;
+                }
             } catch (Exception e) {
                 if (Nukkit.DEBUG > 1) {
                     this.server.getLogger().logException(e);
@@ -170,6 +177,9 @@ public class Network {
                 log.fatal(this.server.getLanguage().translateString("nukkit.server.networkError", new String[]{interfaz.getClass().getName(), Utils.getExceptionMessage(e)}));
             }
         }
+        InboundDrainer.drain(sessions,
+                participants * RakNetInterface.MAX_INBOUND_PACKETS_PER_INTERFACE_TICK,
+                participants * RakNetInterface.MAX_INBOUND_BYTES_PER_INTERFACE_TICK);
     }
 
     public void registerInterface(SourceInterface interfaz) {

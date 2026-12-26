@@ -6,6 +6,7 @@ import cn.nukkit.event.player.PlayerCreationEvent;
 import cn.nukkit.event.server.QueryRegenerateEvent;
 import cn.nukkit.network.protocol.ProtocolInfo;
 import cn.nukkit.network.proxy.ProxyProtocolHandler;
+import cn.nukkit.network.session.InboundSession;
 import cn.nukkit.network.session.NetworkPlayerSession;
 import cn.nukkit.network.session.RakNetPlayerSession;
 import cn.nukkit.utils.Utils;
@@ -63,7 +64,6 @@ public class RakNetInterface implements AdvancedSourceInterface {
     private final Set<RakNetPlayerSession> pendingSessions = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private final long serverId = ThreadLocalRandom.current().nextLong();
-    private int inboundRoundRobinCursor;
 
     public RakNetInterface(Server server) {
         this.server = server;
@@ -258,7 +258,6 @@ public class RakNetInterface implements AdvancedSourceInterface {
             }
         }
 
-        List<RakNetPlayerSession> activeSessions = new ArrayList<>(this.sessions.size());
         Iterator<RakNetPlayerSession> iterator = this.sessions.values().iterator();
         while (iterator.hasNext()) {
             RakNetPlayerSession nukkitSession = iterator.next();
@@ -272,33 +271,19 @@ public class RakNetInterface implements AdvancedSourceInterface {
                 }
                 this.clearProxyProtocolMapping(nukkitSession);
                 iterator.remove();
-            } else {
-                activeSessions.add(nukkitSession);
             }
         }
-        this.drainInboundFairly(activeSessions);
         return true;
     }
 
-    void drainInboundFairly(List<RakNetPlayerSession> activeSessions) {
-        if (activeSessions.isEmpty()) {
-            this.inboundRoundRobinCursor = 0;
-            return;
+    @Override
+    public boolean collectInbound(Collection<InboundSession> sessions) {
+        for (RakNetPlayerSession session : this.sessions.values()) {
+            if (session.getDisconnectReason() == null && session.getPlayer() != null) {
+                sessions.add(session);
+            }
         }
-        int size = activeSessions.size();
-        int start = Math.floorMod(this.inboundRoundRobinCursor, size);
-        int remainingPackets = MAX_INBOUND_PACKETS_PER_INTERFACE_TICK;
-        long remainingBytes = MAX_INBOUND_BYTES_PER_INTERFACE_TICK;
-        int visited = 0;
-        while (visited < size && remainingPackets > 0 && remainingBytes > 0L) {
-            RakNetPlayerSession nukkitSession = activeSessions.get((start + visited) % size);
-            RakNetPlayerSession.InboundDrain drained =
-                    nukkitSession.serverTick(remainingPackets, remainingBytes);
-            remainingPackets -= drained.packets();
-            remainingBytes -= drained.bytes();
-            visited++;
-        }
-        this.inboundRoundRobinCursor = (start + (visited < size ? visited : 1)) % size;
+        return true;
     }
 
     public void queueSessionForPlayerCreation(RakNetPlayerSession session) {

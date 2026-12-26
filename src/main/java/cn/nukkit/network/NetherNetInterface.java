@@ -5,6 +5,7 @@ import cn.nukkit.Server;
 import cn.nukkit.event.player.PlayerCreationEvent;
 import cn.nukkit.event.server.QueryRegenerateEvent;
 import cn.nukkit.network.protocol.ProtocolInfo;
+import cn.nukkit.network.session.InboundSession;
 import cn.nukkit.network.session.NetherNetPlayerSession;
 import cn.nukkit.network.session.NetworkPlayerSession;
 import cn.nukkit.network.session.RakNetPlayerSession;
@@ -98,7 +99,6 @@ public class NetherNetInterface implements AdvancedSourceInterface {
     private final AtomicReference<String> pongNonce = new AtomicReference<>(String.format("%016x", new SecureRandom().nextLong()));
 
     private volatile boolean accepting = true;
-    private int inboundRoundRobinCursor;
 
     public NetherNetInterface(Server server, NetherNetSettings settings) {
         this(server, settings, null);
@@ -540,7 +540,6 @@ public class NetherNetInterface implements AdvancedSourceInterface {
             }
         }
 
-        List<NetherNetPlayerSession> activeSessions = new ArrayList<>(this.sessions.size());
         Iterator<NetherNetPlayerSession> iterator = this.sessions.values().iterator();
         while (iterator.hasNext()) {
             NetherNetPlayerSession nukkitSession = iterator.next();
@@ -561,33 +560,19 @@ public class NetherNetInterface implements AdvancedSourceInterface {
                 // Last resort when every session-level signal went missing: a session in the map
                 // was active when it entered, so an inactive channel is a remote close
                 nukkitSession.disconnect("transport:closed_by_remote_peer");
-            } else {
-                activeSessions.add(nukkitSession);
             }
         }
-        this.drainInboundFairly(activeSessions);
         return true;
     }
 
-    private void drainInboundFairly(List<NetherNetPlayerSession> activeSessions) {
-        if (activeSessions.isEmpty()) {
-            this.inboundRoundRobinCursor = 0;
-            return;
+    @Override
+    public boolean collectInbound(Collection<InboundSession> sessions) {
+        for (NetherNetPlayerSession session : this.sessions.values()) {
+            if (session.getDisconnectReason() == null && session.getPlayer() != null) {
+                sessions.add(session);
+            }
         }
-        int size = activeSessions.size();
-        int start = Math.floorMod(this.inboundRoundRobinCursor, size);
-        int remainingPackets = RakNetInterface.MAX_INBOUND_PACKETS_PER_INTERFACE_TICK;
-        long remainingBytes = RakNetInterface.MAX_INBOUND_BYTES_PER_INTERFACE_TICK;
-        int visited = 0;
-        while (visited < size && remainingPackets > 0 && remainingBytes > 0L) {
-            NetherNetPlayerSession nukkitSession = activeSessions.get((start + visited) % size);
-            RakNetPlayerSession.InboundDrain drained =
-                    nukkitSession.serverTick(remainingPackets, remainingBytes);
-            remainingPackets -= drained.packets();
-            remainingBytes -= drained.bytes();
-            visited++;
-        }
-        this.inboundRoundRobinCursor = (start + (visited < size ? visited : 1)) % size;
+        return true;
     }
 
     public void queueSessionForPlayerCreation(NetherNetPlayerSession session) {

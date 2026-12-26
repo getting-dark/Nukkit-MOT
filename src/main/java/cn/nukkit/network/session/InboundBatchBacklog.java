@@ -26,10 +26,14 @@ final class InboundBatchBacklog {
     }
 
     synchronized boolean offer(byte[] payload, boolean prefixed, CompressionProvider compression) {
+        return offer(payload, prefixed, compression, System.nanoTime());
+    }
+
+    synchronized boolean offer(byte[] payload, boolean prefixed, CompressionProvider compression, long receivedNanos) {
         if (!canOffer(payload.length)) {
             return false;
         }
-        encoded.addLast(new EncodedBatch(payload, prefixed, compression));
+        encoded.addLast(new EncodedBatch(payload, prefixed, compression, receivedNanos));
         encodedBytes += payload.length;
         return true;
     }
@@ -71,6 +75,6 @@ final class InboundBatchBacklog {
         pendingDecoded = null;
     }
 
-    record EncodedBatch(byte[] payload, boolean prefixed, CompressionProvider compression) {
+    record EncodedBatch(byte[] payload, boolean prefixed, CompressionProvider compression, long receivedNanos) {
     }
 }
