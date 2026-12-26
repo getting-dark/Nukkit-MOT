@@ -3250,7 +3250,7 @@ public class Player extends EntityHuman implements CommandSender, InventoryHolde
      * Internal: Check nearby entities and try to pick them up
      */
     protected void checkNearEntities() {
-        for (Entity entity : CollisionHelper.getPickupEntities(this.level, this.boundingBox.grow(1, 0.5, 1), false)) {
+        for (Entity entity : CollisionHelper.getPickupEntities(this.level, this.boundingBox.grow(1, 1, 1), false)) {
             //entity.scheduleUpdate();
 
             if (!entity.isAlive()) {
