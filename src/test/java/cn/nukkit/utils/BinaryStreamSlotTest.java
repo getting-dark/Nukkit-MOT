@@ -9,7 +9,9 @@ import cn.nukkit.level.GlobalBlockPalette;
 import cn.nukkit.nbt.tag.CompoundTag;
 import cn.nukkit.nbt.tag.ListTag;
 import cn.nukkit.nbt.tag.StringTag;
+import cn.nukkit.network.protocol.InventoryTransactionPacket;
 import cn.nukkit.network.protocol.ProtocolInfo;
+import cn.nukkit.network.protocol.types.NetworkInventoryAction;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.UnpooledByteBufAllocator;
@@ -418,6 +420,82 @@ class BinaryStreamSlotTest {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         stream.putLShort(bytes.length);
         stream.put(bytes);
+    }
+
+    @Test
+    void inventoryBlockVariantsSurviveAcrossFlatteningBoundaries() throws Exception {
+        boolean oldHash = GlobalBlockPalette.useHashedBlockNetworkIds();
+        try {
+            for (boolean hash : new boolean[]{false, true}) {
+                GlobalBlockPalette.setUseHashedBlockNetworkIds(hash);
+                for (GameVersion version : GameVersion.values()) {
+                    // Bedrock 1.18.12 shares protocol 486 with 1.18.10.
+                    if (version.isNetEase() || version.getProtocol() < ProtocolInfo.v1_18_10) continue;
+                    for (Mode mode : Mode.values()) {
+                        if (!mode.supports(version)) continue;
+                        for (int[] variant : new int[][]{
+                                {Block.STONE, 5}, {Block.RED_FLOWER, 1}, {Block.RED_FLOWER, 4},
+                                {Block.SAND, 1}, {Block.STAINED_GLASS, 5}, {Block.CHEST, 0},
+                                {Item.getBlockItemId(Block.CORAL_FAN), 11}}) {
+                            Item original = item(variant[0], variant[1], true);
+                            Item decoded = mode.decode(version, mode.encode(version, original));
+                            assertTrue(original.equalsExact(decoded),
+                                    version + " " + mode + " hash=" + hash + " " + original + " -> " + decoded);
+                        }
+                    }
+                }
+            }
+        } finally {
+            GlobalBlockPalette.setUseHashedBlockNetworkIds(oldHash);
+        }
+    }
+
+    @Test
+    void inventoryMovesAndDropsPreserveBlockItems() {
+        for (GameVersion version : List.of(GameVersion.V1_18_10, GameVersion.V1_19_70,
+                GameVersion.V1_20_30, GameVersion.V1_20_60, GameVersion.getLastVersion())) {
+            for (Item stack : List.of(item(Block.STONE, 5, true), item(Block.RED_FLOWER, 1, true))) {
+                for (int destination : new int[]{NetworkInventoryAction.SOURCE_CONTAINER, NetworkInventoryAction.SOURCE_WORLD}) {
+                    InventoryTransactionPacket packet = new InventoryTransactionPacket();
+                    packet.protocol = version.getProtocol();
+                    packet.gameVersion = version;
+                    NetworkInventoryAction remove = new NetworkInventoryAction();
+                    remove.sourceType = NetworkInventoryAction.SOURCE_CONTAINER;
+                    remove.inventorySlot = 3;
+                    remove.oldItem = stack;
+                    remove.newItem = Item.get(Item.AIR);
+                    remove.write(packet);
+                    NetworkInventoryAction add = new NetworkInventoryAction();
+                    add.sourceType = destination;
+                    add.inventorySlot = destination == NetworkInventoryAction.SOURCE_WORLD ? 0 : 7;
+                    add.oldItem = Item.get(Item.AIR);
+                    add.newItem = stack;
+                    add.write(packet);
+
+                    packet.setBuffer(packet.getBuffer(), 0);
+                    NetworkInventoryAction source = new NetworkInventoryAction().read(packet);
+                    NetworkInventoryAction target = new NetworkInventoryAction().read(packet);
+                    assertTrue(stack.equalsExact(source.oldItem), version + " source " + stack);
+                    assertTrue(stack.equalsExact(target.newItem), version + " destination " + stack);
+                    assertEquals(destination, target.sourceType);
+                    assertTrue(packet.feof());
+                }
+            }
+        }
+    }
+
+    @Test
+    void blockStateCannotChangeTheNetworkItemType() throws Exception {
+        for (GameVersion version : List.of(GameVersion.V1_18_10, GameVersion.V1_20_60)) {
+            Item stone = item(Block.STONE, 0, true);
+            int flower = GlobalBlockPalette.getOrCreateRuntimeId(version, Block.RED_FLOWER, 4);
+            byte[] slot = Mode.SLOT.encode(version, stone);
+            assertTrue(stone.equalsExact(Mode.SLOT.decode(version, replaceRuntime(slot, version, Mode.SLOT, flower))));
+            if (version == GameVersion.V1_20_60) {
+                int andesite = GlobalBlockPalette.getOrCreateRuntimeId(version, Block.STONE, 5);
+                assertTrue(stone.equalsExact(Mode.SLOT.decode(version, replaceRuntime(slot, version, Mode.SLOT, andesite))));
+            }
+        }
     }
 
     /** Native inbound decode regression: mushroom state must survive inbound item decoding. */

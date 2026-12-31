@@ -1241,17 +1241,8 @@ public class BinaryStream {
             stackNetId = this.getVarInt();
         }
 
-        int blockRuntimeId = this.getVarInt();// blockRuntimeId
-        damage = mushroomBlockDamage(gameVersion, id, damage, blockRuntimeId);
-        //TODO 在1.21.30会得到错误数据
-        if (protocolId < ProtocolInfo.v1_19_0_31) {
-            if (id != null && id < 256 && id != 166) { // ItemBlock
-                int fullId = GlobalBlockPalette.getLegacyFullId(gameVersion, blockRuntimeId);
-                if (fullId != -1) {
-                    damage = fullId & Block.DATA_MASK;
-                }
-            }
-        }
+        int blockRuntimeId = this.getVarInt();
+        damage = blockItemDamage(gameVersion, id, damage, runtimeId, blockRuntimeId);
 
         byte[] bytes = this.getByteArray();
         ByteBuf buf = Unpooled.wrappedBuffer(bytes);
@@ -1972,19 +1963,25 @@ public class BinaryStream {
         }
     }
 
-    // Mushroom variants share one item runtime ID; their state lives in the block palette ID.
-    // Keep this narrow: other item families have different metadata canonicalization rules.
-    private static int mushroomBlockDamage(GameVersion version, Integer id, int damage, int blockRuntimeId) {
-        if (version.getProtocol() < ProtocolInfo.v1_19_0_31 || id == null
-                || (id != Block.BROWN_MUSHROOM_BLOCK && id != Block.RED_MUSHROOM_BLOCK)) {
+    // Before flattening, several block variants share one item ID and zero aux.
+    private static int blockItemDamage(GameVersion version, Integer id, int damage, int runtimeId, int blockRuntimeId) {
+        if (id == null || id > 255 || damage != 0) {
             return damage;
         }
         int fullId = GlobalBlockPalette.shouldUseHashedBlockNetworkIds(version)
                 ? GlobalBlockPalette.getLegacyFullIdFromHashId(version, blockRuntimeId)
                 : GlobalBlockPalette.getLegacyFullId(version, blockRuntimeId);
-        // A client's unrelated/unknown palette entry must not graft metadata onto this item.
-        return fullId != -1 && (fullId >> Block.DATA_BITS) == id
-                ? fullId & Block.DATA_MASK : damage;
+        int blockId = fullId >> Block.DATA_BITS;
+        int meta = fullId & Block.DATA_MASK;
+        if (fullId == -1 || meta == 0 || Item.getBlockItemId(blockId) != id) {
+            return damage;
+        }
+        // Some default items (e.g. chests) encode as a nonzero facing. Keep the item default.
+        if (GlobalBlockPalette.getOrCreateRuntimeId(version, blockId, 0) == blockRuntimeId) {
+            return damage;
+        }
+        // A flattened variant may have the same legacy block ID but a different network item ID.
+        return RuntimeItems.getMapping(version).toRuntime(id, meta).getRuntimeId() == runtimeId ? meta : damage;
     }
 
     public Item getNetworkItemStackDescriptor(GameVersion gameVersion) {
@@ -2058,7 +2055,7 @@ public class BinaryStream {
             blockRuntimeId = (int) this.getUnsignedVarInt();
         }
 
-        damage = mushroomBlockDamage(gameVersion, id, damage, blockRuntimeId);
+        damage = blockItemDamage(gameVersion, id, damage, runtimeId, blockRuntimeId);
 
         byte[] nbt = new byte[0];
         String[] canPlace = null;
