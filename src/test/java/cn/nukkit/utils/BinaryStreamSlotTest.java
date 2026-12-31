@@ -9,6 +9,7 @@ import cn.nukkit.level.GlobalBlockPalette;
 import cn.nukkit.nbt.tag.CompoundTag;
 import cn.nukkit.nbt.tag.ListTag;
 import cn.nukkit.nbt.tag.StringTag;
+import cn.nukkit.nbt.tag.Tag;
 import cn.nukkit.network.protocol.InventoryTransactionPacket;
 import cn.nukkit.network.protocol.ProtocolInfo;
 import cn.nukkit.network.protocol.types.NetworkInventoryAction;
@@ -447,6 +448,44 @@ class BinaryStreamSlotTest {
             }
         } finally {
             GlobalBlockPalette.setUseHashedBlockNetworkIds(oldHash);
+        }
+    }
+
+    @Test
+    void fireworkExplosionListKeepsItsEmptyElementType() throws Exception {
+        for (int type : new int[]{Tag.TAG_End, Tag.TAG_Byte, Tag.TAG_Compound}) {
+            ListTag<CompoundTag> explosions = new ListTag<>("Explosions");
+            explosions.type = (byte) type;
+            Item rocket = Item.get(Item.FIREWORKS, 0, 3);
+            rocket.setNamedTag(new CompoundTag().putCompound("Fireworks",
+                    new CompoundTag().putByte("Flight", 1).putList(explosions)));
+            for (GameVersion version : List.of(GameVersion.V1_18_10, GameVersion.V1_20_60, V2168)) {
+                for (Mode mode : Mode.values()) {
+                    if (!mode.supports(version)) continue;
+                    Item decoded = mode.decode(version, mode.encode(version, rocket));
+                    assertEquals(type, decoded.getNamedTag().getCompound("Fireworks").getList("Explosions").type);
+                    assertTrue(rocket.equalsExact(decoded), version + " " + mode);
+                }
+            }
+        }
+    }
+
+    @Test
+    void archaeologyItemsKeepAuxOnlyWhenTheBlockStateIsMissing() throws Exception {
+        for (GameVersion version : List.of(GameVersion.V1_19_70_24, GameVersion.V1_19_70,
+                GameVersion.V1_19_80, GameVersion.V1_20_50_NETEASE, GameVersion.V1_20_50)) {
+            for (int block : new int[]{Block.SUSPICIOUS_SAND, Block.SUSPICIOUS_GRAVEL}) {
+                if (block == Block.SUSPICIOUS_GRAVEL && version.getProtocol() < ProtocolInfo.v1_19_80) continue;
+                Item stack = item(Item.getBlockItemId(block), 8, true);
+                for (Mode mode : List.of(Mode.SLOT, Mode.CRAFTING)) {
+                    byte[] encoded = mode.encode(version, stack);
+                    BinaryStream header = new BinaryStream(encoded);
+                    header.getVarInt();
+                    header.getLShort();
+                    assertEquals(version == GameVersion.V1_20_50 ? 0 : 8, header.getUnsignedVarInt());
+                    assertTrue(stack.equalsExact(mode.decode(version, encoded)), version + " " + mode + " " + stack);
+                }
+            }
         }
     }
 

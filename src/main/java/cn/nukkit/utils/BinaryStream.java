@@ -1688,6 +1688,14 @@ public class BinaryStream {
             RuntimeEntry runtimeEntry = mapping.toRuntime(id, meta);
             runtimeId = runtimeEntry.getRuntimeId();
             damage = isBlock || isDurable || runtimeEntry.isHasDamage() ? 0 : meta;
+            // Some experimental palettes advertise the item before they include its block
+            // states. The INFO_UPDATE fallback cannot carry the hanging bit, so retain aux.
+            if (isBlock && meta != 0 && !runtimeEntry.isHasDamage()
+                    && (item.getBlockId() == Block.SUSPICIOUS_SAND || item.getBlockId() == Block.SUSPICIOUS_GRAVEL)
+                    && !GlobalBlockPalette.getPaletteByProtocol(gameVersion).getLegacyToRuntimeIdMap()
+                            .containsKey((item.getBlockId() << Block.DATA_BITS) | meta)) {
+                damage = meta;
+            }
         }
 
         this.putVarInt(runtimeId);

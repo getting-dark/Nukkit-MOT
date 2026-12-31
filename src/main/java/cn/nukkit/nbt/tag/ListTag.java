@@ -38,8 +38,8 @@ public class ListTag<T extends Tag> extends Tag {
 
     @Override
     void write(NBTOutputStream dos) throws IOException {
+        // Empty lists retain their declared element type, including TAG_End in firework NBT.
         if (!list.isEmpty()) type = list.get(0).getId();
-        else type = 1;
 
         dos.writeByte(type);
         dos.writeInt(list.size());
